@@ -39,9 +39,9 @@ from schemas import (
     UserPublicInfo
 )
 import secrets
-from parser import parse_transcript_document
-from ml_engine import process_skill_assessment
+from parser import DocumentExtractionError, parse_transcript_document
 from rag_service import OllamaAIService, chroma_service, OLLAMA_BASE_URL, OLLAMA_MODEL
+from recommendation_service import generate_ai_assessment
 from database import (
     init_db,
     save_roadmap,
@@ -95,9 +95,9 @@ app.add_middleware(
 async def http_exception_handler(request: Request, exc: HTTPException):
     problem = ProblemDetails(
         type=f"https://majormatch.vn/errors/{exc.status_code}",
-        title=exc.detail if isinstance(exc.detail, str) else "Lỗi Xử Lý Yêu Cầu",
+        title=exc.detail.get("message", "Lỗi xử lý tài liệu") if isinstance(exc.detail, dict) else str(exc.detail),
         status=exc.status_code,
-        detail=str(exc.detail),
+        detail=exc.detail.get("message", "Lỗi xử lý tài liệu") if isinstance(exc.detail, dict) else str(exc.detail),
         instance=str(request.url.path),
         timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     )
@@ -202,13 +202,13 @@ async def upload_transcript(
     student_id: Optional[str] = Form(None, description="Mã số sinh viên nếu đã đăng nhập")
 ):
     # 1. Kiểm tra kích thước và định dạng tệp tin
-    if not file.filename.lower().endswith(".pdf"):
+    if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="Hệ thống chỉ chấp nhận tệp định dạng PDF (.pdf)."
         )
 
-    file_bytes = await file.read()
+    file_bytes = await file.read(10 * 1024 * 1024 + 1)
     if len(file_bytes) > 10 * 1024 * 1024:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -226,8 +226,8 @@ async def upload_transcript(
     try:
         response = await run_in_threadpool(parse_transcript_document, file_bytes)
 
-        # Nếu có student_id, tự động lưu vĩnh viễn hồ sơ vào CSDL
-        if student_id and response.profile_data:
+        # Nếu có student_id và tệp là hồ sơ hợp lệ (CV hoặc Bảng điểm), tự động lưu vào CSDL
+        if student_id and response.profile_data and response.profile_data.is_valid_profile:
             p = response.profile_data
             courses_dicts = [c.model_dump() for c in p.courses]
             try:
@@ -243,11 +243,10 @@ async def upload_transcript(
                 print(f"Lỗi tự động lưu user_profile: {e}")
 
         return response
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Lỗi trong quá trình bóc tách tệp PDF: {str(e)}"
-        )
+    except DocumentExtractionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Không thể xử lý PDF. Vui lòng thử lại; không có dữ liệu mẫu được tạo.") from exc
     finally:
         del file_bytes
 
@@ -261,7 +260,8 @@ async def save_profile_endpoint(student_id: str, request: Request):
         raise HTTPException(status_code=400, detail="Dữ liệu JSON không hợp lệ.")
 
     full_name = str(data.get("full_name", f"Sinh viên {student_id}")).strip()
-    gpa = float(data.get("cumulative_gpa", data.get("gpa", 0.0)))
+    gpa_value = data.get("cumulative_gpa", data.get("gpa"))
+    gpa = float(gpa_value) if gpa_value is not None else None
     credits = int(data.get("total_credits", 0))
     courses = data.get("courses", [])
     skills = data.get("detected_skills", [])
@@ -291,31 +291,31 @@ async def get_profile_endpoint(student_id: str):
 
 
 # =============================================================================
-# ENDPOINT 2: ĐỊNH LƯỢNG NĂNG LỰC & KHOẢNG CÁCH KỸ NĂNG (ML ENGINE)
+# ENDPOINT 2: GỢI Ý CHUYÊN NGÀNH BẰNG QWEN
 # =============================================================================
 @app.post(
     "/api/v1/assessment/calculate-match",
     response_model=CalculateMatchResponse,
-    summary="Tính toán Cosine Similarity, % Phù hợp và Tọa độ Radar Chart & Lưu CSDL SQLite",
+    summary="Dùng Qwen xếp hạng đúng các lĩnh vực người học đã chọn và lưu kết quả",
     tags=["Assessment"]
 )
 async def calculate_match(request_body: CalculateMatchRequest):
     try:
-        result = await run_in_threadpool(process_skill_assessment, request_body)
-        student_id = getattr(request_body, "student_id", "SV-2025001")
-
-        # Lưu vĩnh viễn kết quả đánh giá kỹ năng vào CSDL SQLite
-        save_assessment(
-            student_id=student_id,
-            target_career=",".join(request_body.target_career_tags),
-            assessment_dict=result.model_dump()
-        )
+        result = await generate_ai_assessment(request_body)
+        if request_body.student_id:
+            save_assessment(
+                student_id=request_body.student_id,
+                target_career=",".join(request_body.target_career_tags),
+                assessment_dict=result.model_dump()
+            )
 
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Lỗi tính toán mô hình học máy: {str(e)}"
+            detail="Không thể tạo kết quả AI. Không dùng dữ liệu mẫu để thay thế."
         )
 
 
@@ -367,25 +367,29 @@ async def save_assessment_endpoint(student_id: str, request_body: Dict[str, Any]
 async def generate_roadmap(request_body: RoadmapGenerationRequest):
     try:
         response = await OllamaAIService.generate_roadmap_json(request_body)
-        student_id = request_body.student_id or "SV-2025001"
-        response.student_id = student_id
+        response.student_id = request_body.student_id
         response.target_major_id = request_body.target_major_id
 
-        # Lưu vĩnh viễn lộ trình vào CSDL SQLite
-        save_roadmap(
-            student_id=student_id,
-            target_major_id=request_body.target_major_id,
-            target_major_name=response.target_major,
-            job_readiness=response.job_readiness_percentage,
-            phases=[s.model_dump() for s in response.semesters],
-            completed_items={}
-        )
+        # Chỉ ghi hồ sơ nếu người gọi cung cấp định danh thật và có readiness thực.
+        if request_body.student_id and response.job_readiness_percentage is not None:
+            save_roadmap(
+                student_id=request_body.student_id,
+                target_major_id=request_body.target_major_id,
+                target_major_name=response.target_major,
+                job_readiness=response.job_readiness_percentage,
+                phases=[s.model_dump() for s in response.semesters],
+                completed_items={},
+                curriculum_cohort_year=response.curriculum_cohort_year,
+                curriculum_sources=response.curriculum_sources,
+            )
 
         return response
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Lỗi sinh lộ trình học tập: {str(e)}"
+            detail="Không thể sinh lộ trình từ dữ liệu CTĐT đã xác minh."
         )
 
 
@@ -400,6 +404,11 @@ async def get_saved_roadmap_endpoint(student_id: str):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Chưa có lộ trình học tập nào được lưu cho sinh viên {student_id}."
+        )
+    if not record.get("curriculum_cohort_year") or not record.get("curriculum_sources"):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Lộ trình đã lưu chưa có nguồn CTĐT theo khóa; hãy tạo lại để lấy dữ liệu đã xác minh.",
         )
     return record
 
@@ -478,13 +487,14 @@ async def save_chat_message_endpoint(student_id: str, request: Request):
 # =============================================================================
 @app.get(
     "/api/v1/curriculum/{major_id}",
-    summary="Truy vấn khung chương trình đào tạo mẫu từ ChromaDB",
+    summary="Truy vấn khung CTĐT đã xác minh theo khóa từ ChromaDB",
     tags=["Curriculum"]
 )
-async def get_curriculum(major_id: str):
-    courses = chroma_service.query_recommended_courses([], major_id, top_k=10)
+async def get_curriculum(major_id: str, curriculum_cohort_year: int):
+    courses = chroma_service.query_recommended_courses([], major_id, curriculum_cohort_year, top_k=10)
     return {
         "major_id": major_id,
+        "curriculum_cohort_year": curriculum_cohort_year,
         "total_courses": len(courses),
         "courses": courses
     }
@@ -767,8 +777,8 @@ async def update_user_profile_endpoint(student_id: str, req: UpdateUserProfileLo
         """, (
             student_id,
             req.full_name or "Sinh viên",
-            target_gpa if target_gpa is not None else 3.25,
-            target_credits if target_credits is not None else 68,
+            target_gpa if target_gpa is not None else None,
+            target_credits if target_credits is not None else 0,
             json.dumps([]),
             json.dumps([]),
             json.dumps({}),

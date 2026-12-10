@@ -36,6 +36,8 @@ def init_db():
         target_major_id TEXT NOT NULL,
         target_major_name TEXT NOT NULL,
         job_readiness_percentage REAL NOT NULL,
+        curriculum_cohort_year INTEGER,
+        curriculum_sources TEXT,
         phases_data TEXT NOT NULL,
         completed_items TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
@@ -120,6 +122,16 @@ def init_db():
     except Exception:
         pass
 
+    # Các lộ trình cũ không có cohort/source; chúng sẽ được đánh dấu cũ ở API.
+    for column_name, column_type in (
+        ("curriculum_cohort_year", "INTEGER"),
+        ("curriculum_sources", "TEXT"),
+    ):
+        try:
+            cursor.execute(f"ALTER TABLE roadmaps ADD COLUMN {column_name} {column_type};")
+        except Exception:
+            pass
+
     # Tự động khởi tạo tài khoản Admin mặc định chuẩn (admin / admin123)
     try:
         cursor.execute("SELECT student_id FROM users WHERE student_id = 'admin';")
@@ -158,29 +170,34 @@ def save_roadmap(
     target_major_name: str,
     job_readiness: float,
     phases: List[Dict[str, Any]],
-    completed_items: Optional[Dict[str, bool]] = None
+    completed_items: Optional[Dict[str, bool]] = None,
+    curriculum_cohort_year: Optional[int] = None,
+    curriculum_sources: Optional[List[str]] = None,
 ) -> None:
     """Lưu mới hoặc cập nhật toàn bộ lộ trình học tập vào CSDL."""
     conn = get_db_connection()
     now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     completed_str = json.dumps(completed_items or {})
     phases_str = json.dumps(phases, ensure_ascii=False)
+    sources_str = json.dumps(curriculum_sources or [], ensure_ascii=False)
 
     with conn:
         conn.execute("""
         INSERT INTO roadmaps (
             student_id, target_major_id, target_major_name, job_readiness_percentage,
-            phases_data, completed_items, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            curriculum_cohort_year, curriculum_sources, phases_data, completed_items, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(student_id) DO UPDATE SET
             target_major_id = excluded.target_major_id,
             target_major_name = excluded.target_major_name,
             job_readiness_percentage = excluded.job_readiness_percentage,
+            curriculum_cohort_year = excluded.curriculum_cohort_year,
+            curriculum_sources = excluded.curriculum_sources,
             phases_data = excluded.phases_data,
             updated_at = excluded.updated_at;
         """, (
             student_id, target_major_id, target_major_name, job_readiness,
-            phases_str, completed_str, now_str, now_str
+            curriculum_cohort_year, sources_str, phases_str, completed_str, now_str, now_str
         ))
     conn.close()
 
@@ -191,7 +208,7 @@ def get_roadmap(student_id: str) -> Optional[Dict[str, Any]]:
     cursor = conn.cursor()
     cursor.execute("""
     SELECT student_id, target_major_id, target_major_name, job_readiness_percentage,
-           phases_data, completed_items, created_at, updated_at
+           curriculum_cohort_year, curriculum_sources, phases_data, completed_items, created_at, updated_at
     FROM roadmaps
     WHERE student_id = ?;
     """, (student_id,))
@@ -211,10 +228,17 @@ def get_roadmap(student_id: str) -> Optional[Dict[str, Any]]:
     except Exception:
         completed = {}
 
+    try:
+        sources = json.loads(row["curriculum_sources"] or "[]")
+    except Exception:
+        sources = []
+
     return {
         "student_id": row["student_id"],
         "target_major": row["target_major_name"],
         "target_major_id": row["target_major_id"],
+        "curriculum_cohort_year": row["curriculum_cohort_year"],
+        "curriculum_sources": sources,
         "job_readiness_percentage": row["job_readiness_percentage"],
         "readiness_score": row["job_readiness_percentage"],
         "semesters": phases,  # Tương thích ngược với UI

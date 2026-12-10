@@ -1,0 +1,51 @@
+# AI advisor source and backend change log
+
+Date: 2026-12-10
+Scope: career references stay international/common; roadmap and academic chat use official VKU curriculum records for the learner's cohort.
+Status: implementation is in progress; no training run or runtime verification is claimed.
+
+## Step 1 — Confirm scope and existing provenance
+
+- Confirmed career-interest recommendations must not take taxonomy/benchmark facts from VKU course data.
+- Confirmed roadmap/chat must filter official VKU records by cohort; RAG documents are evidence, while Qwen writes the language response.
+- Inspected the current RIASEC survey and backend. The 10-question questionnaire is project-authored; it is not established as a validated O*NET Interest Profiler instrument.
+- Found the existing `MAJOR_BENCHMARKS` are internal configuration and the course collection used the prior sample-oriented collection name.
+- Outcome: do not claim validated international scoring until actual versioned reference data and reviewed crosswalks are imported.
+
+## Step 2 — Record source references and collection layout
+
+- Added `backend-hpc/data_sources/` with separate `international-career/` and `vku-curricula/` subfolders.
+- Recorded O*NET 31.0, CC BY 4.0 requirements, ESCO v1.2.1, VKU catalog cohort coverage, and the 2023 IT curriculum source.
+- Added empty/header-only templates. They contain no synthetic occupation or course records.
+- Source retrieval in the shell was unavailable in this environment (DNS lookup for `www.onetcenter.org` failed). Therefore no raw source data, row counts, checksums, or fine-tuning corpus have been fabricated or claimed.
+
+## Step 3 — Separate course evidence from career taxonomy
+
+- Replaced the old VKU career-taxonomy note with `docs/VKU_2023_COURSE_EVIDENCE.md`.
+- Restricted the note to two verified course rows from the 2023 IT engineering curriculum. It does not claim standalone Mobile/DevOps programs, competency standards, or full curriculum coverage.
+- The course catalog is not learner evidence; only an explicitly submitted course record may represent the learner's history.
+
+## Step 4 — Make roadmap/chat fail closed without verified cohort sources
+
+- Switched RAG to `vku_official_curricula_v1`; the old `curriculum_courses` sample collection is not queried.
+- Require a valid cohort year (explicitly or parsed from a VKU `YYITnnn` student ID), and filter roadmap retrieval by both cohort and program.
+- Require imported records to carry source URLs and source text.
+- Removed hard-coded deterministic roadmap generation and fabricated chat fallback from `rag_service.py`.
+- Validate Qwen's three phase objects and every recommended course against retrieved course code, exact title, credits, and source-listed skills. Reject duplicates or invented course codes.
+- Readiness stays null unless a real score was supplied. Roadmap persistence occurs only when the request has a real student ID and readiness value.
+- Persist cohort and source URLs with saved roadmaps; old rows without provenance are rejected as stale. Chat ignores saved roadmap context when its cohort/source metadata is absent or mismatched.
+
+## Step 5 — Fine-tuning plan
+
+- `docs/QWEN_VKU_FINE_TUNING_SPEC.md` documents a source-grounded SFT/LoRA evaluation plan for VKU academic Q&A across cohorts.
+- Fine-tuning has not started. The source corpus and reviewed Q&A set do not exist yet; the local 8 GB GPU constraint needs a measured training feasibility check before choosing Qwen 7B QLoRA.
+- Continue retrieval at inference time for exact cohort-specific facts; compare base, RAG, and fine-tuned RAG on held-out official source documents.
+
+## Step 6 — Verification and Git publication
+
+- Static checks: Python AST parse passed for `rag_service.py`, `main.py`, `database.py`, `schemas.py`, `scripts/import_vku_curriculum.py`, and `recommendation_service.py`; `git diff --check` passed.
+- Unit tests, live Chroma import, Qwen generation, browser QA, and source-data accuracy: NOT RUN / NOT VERIFIED.
+- No fine-tuning or dataset download was run. The shell could not resolve `www.onetcenter.org`; source imports remain pending.
+- Git publication plan: client subtree → backend HPC subtree → gateway/infra subtree → parent repository. Remotes map to `majormatch-client`, `majormatch-backend-hpc`, `MajorMatch-Cloud-Infra`, and parent `MajorMatch`; personal mirror is outside the requested four repositories.
+- Repository layout: the parent `MajorMatch` repository contains the full system with all three node implementations; each child repository contains the standalone code for its corresponding node.
+- Git commit and publication results: pending; append the commit ID and each remote push outcome after the push completes.

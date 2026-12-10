@@ -1,245 +1,68 @@
-"""
-Dịch vụ RAG (Retrieval-Augmented Generation) và Tích hợp Mô hình Ngôn ngữ Lớn Ollama Qwen 2.5.
-Quản lý ChromaDB Vectorstore lưu trữ khung chương trình đào tạo, kiểm tra môn tiên quyết
-và điều phối suy luận AI trên Dedicated GPU Node sinh cấu trúc lộ trình cá nhân hóa JSON.
-"""
-
-import os
-import json
+"""Cohort-scoped VKU curriculum retrieval and Qwen advising; no sample fallback."""
 import asyncio
-import httpx
-from typing import List, Dict, Any, AsyncGenerator, Optional
+import json
+import os
+import re
+from typing import Any, AsyncGenerator, Dict, List, Optional
 
 import chromadb
-from chromadb.config import Settings
+import httpx
+from fastapi import HTTPException
 
+from ai_runtime import GPU_SEMAPHORE, OLLAMA_BASE_URL, OLLAMA_MODEL
 from schemas import (
+    ChatStreamRequest,
+    PhaseMilestone,
+    PracticalProject,
+    RecommendedCourse,
     RoadmapGenerationRequest,
     RoadmapGenerationResponse,
-    SemesterMilestone,
-    RecommendedCourse,
-    PracticalProject,
-    ChatStreamRequest
 )
 
-# Biến môi trường và cấu hình
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL_NAME", "qwen2.5:7b-instruct-q4_k_m")
 CHROMADB_HOST = os.getenv("CHROMADB_HOST", "localhost")
 CHROMADB_PORT = int(os.getenv("CHROMADB_PORT", "8001"))
-
-# Semaphore bảo vệ VRAM GPU: Chỉ xử lý tối đa 1 tác vụ LLM đồng thời
-GPU_SEMAPHORE = asyncio.Semaphore(1)
+CURRICULUM_COLLECTION_NAME = "vku_official_curricula_v1"
 
 
-# =============================================================================
-# DỮ LIỆU KHUNG CHƯƠNG TRÌNH ĐÀO TẠO MẪU ĐỂ SEED VÀO CHROMADB (5 CHUYÊN NGÀNH)
-# =============================================================================
-SAMPLE_CURRICULUM_COURSES = [
-    # 1. KHOA HỌC DỮ LIỆU & TRÍ TUỆ NHÂN TẠO (CS_DATA_AI)
-    {
-        "course_code": "CS301",
-        "course_name": "Nhập môn Trí tuệ Nhân tạo",
-        "major_id": "CS_DATA_AI",
-        "credits": 3,
-        "semester": 5,
-        "prerequisites": "CS102,MTH100",
-        "skills": "Artificial Intelligence, Search Algorithms, Heuristic, Logic",
-        "description": "Cung cấp nền tảng về thuật toán tìm kiếm không gian trạng thái, A*, đối kháng Minimax, logic mờ và biểu diễn tri thức."
-    },
-    {
-        "course_code": "CS302",
-        "course_name": "Học máy cơ sở (Machine Learning)",
-        "major_id": "CS_DATA_AI",
-        "credits": 3,
-        "semester": 5,
-        "prerequisites": "CS101,MTH101",
-        "skills": "Machine Learning, Regression, Classification, Scikit-learn, Feature Engineering",
-        "description": "Nghiên cứu các thuật toán hồi quy, phân lớp SVM, Decision Trees, Random Forest và phân cụm K-Means."
-    },
-    {
-        "course_code": "CS401",
-        "course_name": "Học sâu & Thị giác máy tính (Deep Learning & CV)",
-        "major_id": "CS_DATA_AI",
-        "credits": 3,
-        "semester": 6,
-        "prerequisites": "CS302",
-        "skills": "Deep Learning, PyTorch, CNN, Computer Vision, Transfer Learning",
-        "description": "Thiết kế mạng nơ-ron tích chập CNN, huấn luyện mô hình phân loại ảnh và phát hiện đối tượng với PyTorch."
-    },
-    {
-        "course_code": "CS402",
-        "course_name": "Xử lý Ngôn ngữ Tự nhiên & LLM (NLP & Generative AI)",
-        "major_id": "CS_DATA_AI",
-        "credits": 3,
-        "semester": 7,
-        "prerequisites": "CS302",
-        "skills": "NLP, Transformers, BERT, LLM, Prompt Engineering, RAG",
-        "description": "Kiến trúc Attention, Transformer, xây dựng hệ thống hỏi đáp thông minh và Retrieval-Augmented Generation."
-    },
+def _resolve_curriculum_cohort(requested_year: Optional[int], student_id: Optional[str]) -> int:
+    match = re.match(r"^(\d{2})[A-Z]{2,4}\d+$", (student_id or "").strip(), flags=re.IGNORECASE)
+    inferred_year = 2000 + int(match.group(1)) if match else None
+    if requested_year is not None:
+        if 2000 <= requested_year <= 2099:
+            if inferred_year is not None and inferred_year != requested_year:
+                raise HTTPException(status_code=422, detail="Năm khóa không khớp với mã sinh viên.")
+            return requested_year
+        raise HTTPException(status_code=422, detail="Năm khóa học không hợp lệ.")
 
-    # 2. KỸ THUẬT ĐÁM MÂY & VẬN HÀNH HỆ THỐNG (DEVOPS_CLOUD)
-    {
-        "course_code": "DO201",
-        "course_name": "Quản trị Linux & Tự động hóa Shell Scripting",
-        "major_id": "DEVOPS_CLOUD",
-        "credits": 3,
-        "semester": 4,
-        "prerequisites": "IT101",
-        "skills": "Linux, Bash, Shell Scripting, System Administration, OS Internals",
-        "description": "Làm chủ dòng lệnh Linux, quản lý phân quyền, tiến trình, tài nguyên và tự động hóa tác vụ hệ thống bằng Bash script."
-    },
-    {
-        "course_code": "NW201",
-        "course_name": "Mạng máy tính & Giao thức Truyền thông",
-        "major_id": "DEVOPS_CLOUD",
-        "credits": 3,
-        "semester": 4,
-        "prerequisites": "IT101",
-        "skills": "Computer Networks, TCP/IP, DNS, HTTP/HTTPS, Routing, Firewalls",
-        "description": "Mô hình mạng OSI/TCP-IP, định tuyến, phân giải tên miền DNS, cân bằng tải mạng và phân tích gói tin."
-    },
-    {
-        "course_code": "DO301",
-        "course_name": "Containerization & Đóng gói Ứng dụng với Docker",
-        "major_id": "DEVOPS_CLOUD",
-        "credits": 3,
-        "semester": 5,
-        "prerequisites": "DO201,NW201",
-        "skills": "Docker, Containerization, Docker Compose, Linux, Microservices",
-        "description": "Đóng gói ứng dụng đa dịch vụ vào Docker container, tối ưu hóa kích thước Dockerfile và quản lý mạng container."
-    },
-    {
-        "course_code": "DO302",
-        "course_name": "CI/CD Pipeline & Tự động hóa Triển khai",
-        "major_id": "DEVOPS_CLOUD",
-        "credits": 3,
-        "semester": 6,
-        "prerequisites": "DO301",
-        "skills": "CI/CD, GitHub Actions, Jenkins, Automated Testing, Deployment",
-        "description": "Xây dựng luồng tích hợp và triển khai liên tục tự động với GitHub Actions, tích hợp kiểm thử đơn vị và bảo mật."
-    },
-    {
-        "course_code": "CL401",
-        "course_name": "Kiến trúc Điện toán Đám mây & Điều phối Kubernetes",
-        "major_id": "DEVOPS_CLOUD",
-        "credits": 3,
-        "semester": 7,
-        "prerequisites": "DO301,DO302",
-        "skills": "Kubernetes, AWS, Cloud Architecture, Terraform, Infrastructure as Code",
-        "description": "Triển khai cụm Kubernetes phân tán, cấu hình Ingress, Autoscaling và tự động cấp phát tài nguyên đám mây qua Terraform."
-    },
+    if inferred_year is not None:
+        return inferred_year
+    raise HTTPException(
+        status_code=422,
+        detail="Thiếu năm khóa. Hãy truyền curriculum_cohort_year hoặc dùng MSSV VKU dạng YYITnnn/YYAInnn.",
+    )
 
-    # 3. PHÂN TÍCH DỮ LIỆU KINH DOANH (DATA_ANALYTICS)
-    {
-        "course_code": "DA201",
-        "course_name": "SQL Nâng cao & Cơ sở Dữ liệu Phân tích",
-        "major_id": "DATA_ANALYTICS",
-        "credits": 3,
-        "semester": 4,
-        "prerequisites": "IT201",
-        "skills": "SQL, PostgreSQL, Window Functions, Data Modeling, Query Optimization",
-        "description": "Truy vấn phức tạp với Window Functions, CTE, lập mô hình dữ liệu Star Schema và tối ưu hóa hiệu năng truy vấn phân tích."
-    },
-    {
-        "course_code": "DA301",
-        "course_name": "Xác suất Thống kê Ứng dụng & Python Data Analysis",
-        "major_id": "DATA_ANALYTICS",
-        "credits": 3,
-        "semester": 5,
-        "prerequisites": "DA201,MTH100",
-        "skills": "Python, Pandas, NumPy, Statistics, Exploratory Data Analysis, Data Cleaning",
-        "description": "Thu thập, làm sạch và xử lý dữ liệu định lượng với Pandas; áp dụng kiểm định thống kê và phân tích xu hướng."
-    },
-    {
-        "course_code": "DA302",
-        "course_name": "Business Intelligence & Trực quan hóa Dữ liệu (BI)",
-        "major_id": "DATA_ANALYTICS",
-        "credits": 3,
-        "semester": 6,
-        "prerequisites": "DA201,DA301",
-        "skills": "PowerBI, Tableau, Data Visualization, Data Warehousing, KPI Dashboards",
-        "description": "Thiết kế Dashboard trực quan hóa chỉ số KPI kinh doanh đa chiều phục vụ ra quyết định chiến lược với PowerBI và Tableau."
-    },
-    {
-        "course_code": "DA401",
-        "course_name": "Phân tích Dự báo & Khai phá Dữ liệu Doanh nghiệp",
-        "major_id": "DATA_ANALYTICS",
-        "credits": 3,
-        "semester": 7,
-        "prerequisites": "DA301",
-        "skills": "Predictive Analytics, Data Mining, Time Series, Customer Segmentation",
-        "description": "Xây dựng mô hình phân khúc khách hàng, dự báo doanh số chuỗi thời gian và đánh giá tỷ lệ rời bỏ dịch vụ."
-    },
 
-    # 4. KỸ THUẬT PHẦN MỀM & LẬP TRÌNH FULLSTACK (SE_FULLSTACK)
-    {
-        "course_code": "SE201",
-        "course_name": "Lập trình Hướng đối tượng Nâng cao & Clean Code",
-        "major_id": "SE_FULLSTACK",
-        "credits": 3,
-        "semester": 4,
-        "prerequisites": "CS102",
-        "skills": "OOP, Java, Design Patterns, SOLID, Clean Code, Unit Testing",
-        "description": "Mẫu thiết kế Factory, Singleton, Observer, kiến trúc phân tầng và các nguyên lý SOLID viết mã nguồn chuyên nghiệp."
-    },
-    {
-        "course_code": "SE301",
-        "course_name": "Phát triển Ứng dụng Web Fullstack Hiện đại",
-        "major_id": "SE_FULLSTACK",
-        "credits": 3,
-        "semester": 5,
-        "prerequisites": "SE201",
-        "skills": "TypeScript, React, Node.js, Next.js, RESTful API, PostgreSQL",
-        "description": "Xây dựng ứng dụng web hiện đại từ Frontend Single Page Application với React/Next.js đến Backend API với Node.js."
-    },
-    {
-        "course_code": "SE302",
-        "course_name": "Kiến trúc Hệ thống & Microservices",
-        "major_id": "SE_FULLSTACK",
-        "credits": 3,
-        "semester": 6,
-        "prerequisites": "SE201,SE301",
-        "skills": "System Design, Microservices, RESTful API, Docker, Message Queue",
-        "description": "Thiết kế hệ thống chịu tải cao, giao tiếp bất đồng bộ qua RabbitMQ/Kafka và kiến trúc dịch vụ vi mô độc lập."
-    },
+def _source_url(row: Dict[str, Any]) -> str:
+    return str(row.get("source_url") or "").strip()
 
-    # 5. AN TOÀN THÔNG TIN & AN NINH MẠNG (CYBER_SECURITY)
-    {
-        "course_code": "SEC201",
-        "course_name": "An toàn Mạng & Phòng thủ Hệ thống Căn bản",
-        "major_id": "CYBER_SECURITY",
-        "credits": 3,
-        "semester": 4,
-        "prerequisites": "IT101",
-        "skills": "Network Security, Firewalls, Web Security, OSI Security, Linux",
-        "description": "Các nguy cơ tấn công mạng phổ biến, phòng thủ tường lửa, phát hiện xâm nhập IDS/IPS và an toàn hạ tầng mạng."
-    },
-    {
-        "course_code": "SEC301",
-        "course_name": "Mật mã học & Giao thức An toàn",
-        "major_id": "CYBER_SECURITY",
-        "credits": 3,
-        "semester": 5,
-        "prerequisites": "MTH100,SEC201",
-        "skills": "Cryptography, RSA, AES, SSL/TLS, Public Key Infrastructure",
-        "description": "Các thuật toán mã hóa đối xứng, bất đối xứng RSA/ECC, hàm băm SHA, chữ ký số và giao thức bảo mật SSL/TLS."
-    },
-    {
-        "course_code": "SEC302",
-        "course_name": "Kiểm thử Xâm nhập & Đánh giá Lỗ hổng (PenTest)",
-        "major_id": "CYBER_SECURITY",
-        "credits": 3,
-        "semester": 6,
-        "prerequisites": "SEC201,SEC301",
-        "skills": "Penetration Testing, Ethical Hacking, OWASP Top 10, Kali Linux, Vulnerability Assessment",
-        "description": "Phương pháp rà quét lỗ hổng theo OWASP, khai thác an toàn, kiểm thử ứng dụng web và lập báo cáo an ninh."
-    }
-]
+
+def _source_label(row: Dict[str, Any]) -> str:
+    title = str(row.get("source_title") or "Tài liệu CTĐT VKU").strip()
+    page = row.get("page")
+    page_text = f", trang {page}" if page not in (None, "") else ""
+    return f"{title}{page_text}"
+
+
+def _as_string_list(value: Any) -> List[str]:
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, str):
+        return [part.strip() for part in re.split(r"[,;\n]", value) if part.strip()]
+    return []
 
 
 class ChromaDBService:
-    """Quản trị cơ sở dữ liệu Vector ChromaDB."""
+    """Access only the versioned collection of imported, cited VKU source records."""
 
     def __init__(self):
         self.client = None
@@ -247,184 +70,262 @@ class ChromaDBService:
         self._initialize_db()
 
     def _initialize_db(self):
-        """Khởi tạo kết nối ChromaDB với cơ chế fallback client nội bộ."""
         try:
-            # Thử kết nối tới ChromaDB container qua HTTP
             self.client = chromadb.HttpClient(host=CHROMADB_HOST, port=CHROMADB_PORT)
             self.client.heartbeat()
         except Exception:
-            # Fallback sang PersistentClient lưu tại đĩa cục bộ
             persist_dir = os.path.join(os.path.dirname(__file__), "chroma_local_storage")
             self.client = chromadb.PersistentClient(path=persist_dir)
 
-        # Tạo hoặc lấy collection khung môn học
+        # The previous curriculum_courses collection contained sample records.
+        # This separate collection is intentionally empty until verified sources are imported.
         self.collection = self.client.get_or_create_collection(
-            name="curriculum_courses",
-            metadata={"hnsw:space": "cosine"}
-        )
-        self._seed_sample_data()
-
-    def _seed_sample_data(self):
-        """Nạp hoặc đồng bộ toàn bộ khung môn học của 5 chuyên ngành vào ChromaDB."""
-        ids = [c["course_code"] for c in SAMPLE_CURRICULUM_COURSES]
-        documents = [
-            f"{c['course_name']}. Chuyên ngành: {c['major_id']}. Kỹ năng: {c['skills']}. Mô tả: {c['description']}"
-            for c in SAMPLE_CURRICULUM_COURSES
-        ]
-        metadatas = [
-            {
-                "course_code": c["course_code"],
-                "course_name": c["course_name"],
-                "major_id": c["major_id"],
-                "credits": c["credits"],
-                "semester": c["semester"],
-                "prerequisites": c["prerequisites"]
-            }
-            for c in SAMPLE_CURRICULUM_COURSES
-        ]
-        self.collection.upsert(
-            ids=ids,
-            documents=documents,
-            metadatas=metadatas
+            name=CURRICULUM_COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine"},
         )
 
-    def query_recommended_courses(self, missing_skills: List[str], target_major_id: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        """Truy vấn Top các môn học phù hợp nhất theo chuyên ngành mục tiêu để bù đắp kỹ năng."""
-        query_text = " ".join(missing_skills) if missing_skills else f"Chuyên ngành {target_major_id}"
+    @staticmethod
+    def _rows(results: Dict[str, Any]) -> List[Dict[str, Any]]:
+        metadatas = (results or {}).get("metadatas") or [[]]
+        documents = (results or {}).get("documents") or [[]]
+        rows = []
+        for metadata, document in zip(metadatas[0], documents[0]):
+            row = dict(metadata or {})
+            row["source_text"] = document or ""
+            if _source_url(row) and row.get("source_text"):
+                rows.append(row)
+        return rows
 
-        # 1. Thử lọc chính xác theo major_id
-        filter_clause = {"major_id": target_major_id} if target_major_id else None
-        courses: List[Dict[str, Any]] = []
-
+    def query_recommended_courses(
+        self,
+        missing_skills: List[str],
+        target_major_id: str,
+        curriculum_cohort_year: int,
+        top_k: int = 10,
+    ) -> List[Dict[str, Any]]:
+        if not target_major_id:
+            raise HTTPException(status_code=422, detail="Thiếu mã chương trình VKU mục tiêu.")
+        query_text = " ".join(missing_skills) if missing_skills else f"Chương trình {target_major_id}"
         try:
             results = self.collection.query(
                 query_texts=[query_text],
                 n_results=top_k,
-                where=filter_clause
+                where={"$and": [
+                    {"cohort_year": curriculum_cohort_year},
+                    {"program_id": target_major_id},
+                ]},
             )
-            if results and results["metadatas"] and results["metadatas"][0]:
-                for meta in results["metadatas"][0]:
-                    courses.append(dict(meta))
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Không truy vấn được kho CTĐT VKU đã xác minh.") from exc
 
-        # 2. Nếu bộ lọc không đủ kết quả, lấy trực tiếp từ SAMPLE_CURRICULUM_COURSES theo chuyên ngành
-        if len(courses) < 2:
-            direct_matches = [c for c in SAMPLE_CURRICULUM_COURSES if c["major_id"] == target_major_id]
-            for c in direct_matches:
-                if c["course_code"] not in [x["course_code"] for x in courses]:
-                    courses.append(c)
+        rows = self._rows(results)
+        if not rows:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Chưa nạp dữ liệu CTĐT có nguồn dẫn cho chương trình {target_major_id}, khóa {curriculum_cohort_year}.",
+            )
+        return rows
 
-        return courses[:top_k]
+    def query_curriculum(self, query_text: str, curriculum_cohort_year: int, top_k: int = 8) -> List[Dict[str, Any]]:
+        try:
+            results = self.collection.query(
+                query_texts=[query_text],
+                n_results=top_k,
+                where={"cohort_year": curriculum_cohort_year},
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Không truy vấn được kho CTĐT VKU đã xác minh.") from exc
+
+        rows = self._rows(results)
+        if not rows:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Chưa nạp dữ liệu CTĐT có nguồn dẫn cho khóa {curriculum_cohort_year}; chatbot không suy đoán chương trình.",
+            )
+        return rows
 
 
-# Khởi tạo singleton instance cho ChromaDB Service
 chroma_service = ChromaDBService()
 
 
 class OllamaAIService:
-    """Quản lý giao tiếp và suy luận mô hình Qwen 2.5 7B chạy nội bộ trên GPU."""
+    """Qwen generation grounded in retrieved official VKU documents."""
 
     @staticmethod
     def _build_roadmap_prompt(
         request: RoadmapGenerationRequest,
-        retrieved_courses: List[Dict[str, Any]]
+        cohort_year: int,
+        retrieved_courses: List[Dict[str, Any]],
     ) -> str:
-        """Xây dựng Prompt ngữ cảnh hóa (Context-Augmented Prompt) chia theo 3 GIAI ĐOẠN đúng chuyên ngành."""
-        context_str = "\n".join([
-            f"- Môn {c['course_code']}: {c['course_name']} ({c['credits']} tín chỉ). "
-            f"Kỹ năng: {c.get('skills', '')}. Tiên quyết: {c.get('prerequisites', 'Không')}"
-            for c in retrieved_courses
-        ])
-
-        initial_readiness = round(request.initial_readiness_score or 45.6, 1)
-
-        prompt = f"""Bạn là Cố vấn Học tập & Kỹ sư Trưởng AI của hệ thống MajorMatch.
-Hãy sinh một lộ trình phát triển năng lực cá nhân hóa chi tiết theo 3 GIAI ĐOẠN (Phases) cho sinh viên đúng chuyên ngành: {request.target_major_id}.
-LƯU Ý QUAN TRỌNG:
-1. TUYỆT ĐỐI KHÔNG chia theo học kỳ, KHÔNG dùng từ "học kỳ" hoặc "kỳ". Hãy chia theo đúng 3 GIAI ĐOẠN PHÁT TRIỂN NĂNG LỰC:
-   - Giai đoạn 1: Bồi đắp Nền tảng Kỹ thuật Chuyên sâu
-   - Giai đoạn 2: Nâng cao & Ứng dụng Thực chiến
-   - Giai đoạn 3: Tối ưu Hệ thống & Sẵn sàng Nghề nghiệp
-2. CHỈ ĐƯỢC PHÉP SỬ DỤNG CÁC MÔN HỌC TRONG [DANH MỤC MÔN HỌC ĐƯỢC RAG TRUY XUẤT]. TUYỆT ĐỐI KHÔNG tự ý lấy môn học của ngành khác!
-3. Điểm Job Readiness ban đầu của sinh viên là {initial_readiness}%. Giữ nguyên mốc này trong kết quả: "job_readiness_percentage": {initial_readiness}.
-
-[THÔNG TIN SINH VIÊN]
-- Chuyên ngành mục tiêu: {request.target_major_id}
-- Môn đã hoàn thành: {', '.join(request.completed_course_codes) if request.completed_course_codes else 'Chưa có'}
-- Kỹ năng còn khuyết thiếu: {', '.join(request.missing_skills)}
-- Điểm tiềm năng xuất phát: {initial_readiness}%
-
-[DANH MỤC MÔN HỌC TỪ KHUNG ĐÀO TẠO ĐƯỢC RAG TRUY XUẤT CHO CHUYÊN NGÀNH {request.target_major_id}]
-{context_str}
-
-[YÊU CẦU BẮT BUỘC]
-1. Trả về DUY NHẤT một chuỗi JSON hợp lệ (không có markdown giải thích ở ngoài JSON).
-2. Phân bổ các môn trong danh mục trên vào 3 giai đoạn theo độ khó tăng dần.
-3. Đề xuất đề tài đồ án thực chiến (Practical Project) và chứng chỉ chuyên ngành quốc tế phù hợp nhất với ngành {request.target_major_id}.
-
-[ĐỊNH DẠNG JSON MẪU]
-{{
-  "target_major": "{request.target_major_id}",
-  "job_readiness_percentage": {initial_readiness},
-  "readiness_score": {initial_readiness},
-  "semesters": [
-    {{
-      "phase_number": 1,
-      "phase_title": "Giai đoạn 1: Bồi đắp Nền tảng Kỹ thuật Chuyên sâu",
-      "target_focus": "Nắm vững nguyên lý cốt lõi và kỹ năng cơ sở của chuyên ngành",
-      "recommended_courses": [],
-      "certifications": [],
-      "practical_project": {{
-        "project_title": "Dự án Nền tảng",
-        "description": "Mô tả đồ án giai đoạn 1",
-        "target_skills": []
-      }}
-    }},
-    {{
-      "phase_number": 2,
-      "phase_title": "Giai đoạn 2: Nâng cao & Ứng dụng Thực chiến",
-      "target_focus": "Triển khai giải pháp thực tế và làm chủ các công cụ tiêu chuẩn ngành",
-      "recommended_courses": [],
-      "certifications": [],
-      "practical_project": {{
-        "project_title": "Dự án Thực chiến",
-        "description": "Mô tả đồ án giai đoạn 2",
-        "target_skills": []
-      }}
-    }},
-    {{
-      "phase_number": 3,
-      "phase_title": "Giai đoạn 3: Tối ưu Hệ thống & Sẵn sàng Nghề nghiệp",
-      "target_focus": "Tối ưu hóa sản phẩm lớn, sẵn sàng gia nhập doanh nghiệp",
-      "recommended_courses": [],
-      "certifications": [],
-      "practical_project": {{
-        "project_title": "Đồ án Capstone Tốt nghiệp",
-        "description": "Mô tả đồ án giai đoạn 3",
-        "target_skills": []
-      }}
-    }}
-  ]
-}}
+        records = []
+        for row in retrieved_courses:
+            records.append({
+                "course_code": row.get("course_code"),
+                "course_name": row.get("course_name"),
+                "credits": row.get("credits"),
+                "skills": _as_string_list(row.get("skills")),
+                "prerequisites": _as_string_list(row.get("prerequisites")),
+                "program_id": row.get("program_id"),
+                "program_name": row.get("program_name"),
+                "source": _source_label(row),
+                "source_url": _source_url(row),
+                "source_text": row.get("source_text"),
+            })
+        readiness = request.initial_readiness_score
+        allowed_skills = sorted(set(request.missing_skills) | {
+            skill for row in retrieved_courses for skill in _as_string_list(row.get("skills"))
+        })
+        return f"""Bạn là cố vấn học tập MajorMatch. Trả lời bằng tiếng Việt.
+Dữ kiện CTĐT phải lấy nguyên văn từ hồ sơ nguồn bên dưới, đúng khóa {cohort_year} và chương trình {request.target_major_id}.
+Không dùng thông tin từ khóa khác. Không tự thêm môn, mã môn, số tín chỉ, điều kiện tiên quyết hay tuyên bố đây là yêu cầu bắt buộc của VKU.
+Chỉ chọn course_code có trong dữ liệu cung cấp. Tên môn và tín chỉ phải khớp nguồn. Nếu dữ liệu không đủ thì trả danh sách rỗng thay vì đoán.
+Tạo đúng 3 giai đoạn năng lực, không chia theo học kỳ. Đề tài đồ án và chứng chỉ (nếu có) chỉ là gợi ý do AI tạo, không phải dữ kiện/chứng nhận của VKU.
+Chỉ sử dụng target_skills/milestone_skills từ danh sách cho phép sau: {json.dumps(allowed_skills, ensure_ascii=False)}.
+Không tự tạo điểm sẵn sàng. Giữ readiness_score là {readiness if readiness is not None else "null"}.
+Trả DUY NHẤT JSON có dạng:
+{{"target_major":"...","semesters":[{{"phase_number":1,"phase_title":"Giai đoạn 1: ...","target_focus":"...","milestone_skills":[],"recommended_courses":[{{"course_code":"...","course_name":"...","credits":2,"rationale":"...","target_skills":[]}}],"certifications":[],"practical_project":{{"project_title":"...","description":"Gợi ý do AI tạo","target_skills":[]}}}},{{"phase_number":2,"phase_title":"Giai đoạn 2: ...","target_focus":"...","milestone_skills":[],"recommended_courses":[],"certifications":[],"practical_project":{{"project_title":"...","description":"Gợi ý do AI tạo","target_skills":[]}}}},{{"phase_number":3,"phase_title":"Giai đoạn 3: ...","target_focus":"...","milestone_skills":[],"recommended_courses":[],"certifications":[],"practical_project":{{"project_title":"...","description":"Gợi ý do AI tạo","target_skills":[]}}}}]}}
+Thông tin người học:
+- Chương trình mục tiêu: {request.target_major_id}
+- Kỹ năng cần bồi đắp: {json.dumps(request.missing_skills, ensure_ascii=False)}
+- Môn đã hoàn thành theo hồ sơ gửi lên: {json.dumps(request.completed_course_codes, ensure_ascii=False)}
+Nguồn CTĐT đã truy xuất:
+{json.dumps(records, ensure_ascii=False)}
 """
-        return prompt
+
+    @staticmethod
+    def _normalize_roadmap(
+        data: Dict[str, Any],
+        request: RoadmapGenerationRequest,
+        cohort_year: int,
+        retrieved_courses: List[Dict[str, Any]],
+    ) -> RoadmapGenerationResponse:
+        phase_rows = data.get("semesters") or data.get("phases")
+        if not isinstance(phase_rows, list) or len(phase_rows) != 3:
+            raise HTTPException(status_code=502, detail="Qwen không trả đúng ba giai đoạn; không tạo lộ trình thay thế.")
+
+        courses_by_code = {str(row.get("course_code", "")).strip().upper(): row for row in retrieved_courses}
+        allowed_skills = set(request.missing_skills)
+        for row in retrieved_courses:
+            allowed_skills.update(_as_string_list(row.get("skills")))
+        completed_codes = {code.strip().upper() for code in request.completed_course_codes}
+        used_course_codes = set()
+        phases: List[PhaseMilestone] = []
+
+        for index, raw_phase in enumerate(phase_rows, start=1):
+            if not isinstance(raw_phase, dict):
+                raise HTTPException(status_code=502, detail="Qwen trả dữ liệu giai đoạn không hợp lệ.")
+            phase_title = raw_phase.get("phase_title") or raw_phase.get("semester_title")
+            if not isinstance(phase_title, str) or not phase_title.strip():
+                raise HTTPException(status_code=502, detail="Qwen thiếu tên giai đoạn hợp lệ.")
+            raw_courses = raw_phase.get("recommended_courses") or []
+            if not isinstance(raw_courses, list):
+                raise HTTPException(status_code=502, detail="Qwen trả danh sách môn học không hợp lệ.")
+            recommended = []
+            for item in raw_courses:
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=502, detail="Qwen trả một học phần không đúng cấu trúc.")
+                code = str(item.get("course_code") or "").strip().upper()
+                row = courses_by_code.get(code)
+                if not row:
+                    raise HTTPException(status_code=502, detail=f"Qwen đề xuất mã môn ngoài tài liệu VKU: {code or '(trống)'}.")
+                if code in used_course_codes:
+                    raise HTTPException(status_code=502, detail=f"Qwen lặp môn {code} giữa các giai đoạn.")
+                used_course_codes.add(code)
+                source_name = str(row.get("course_name") or "").strip()
+                credits = row.get("credits")
+                if not source_name or not isinstance(credits, int):
+                    raise HTTPException(status_code=503, detail=f"Bản ghi môn {code} thiếu tên hoặc số tín chỉ đã xác minh.")
+                returned_name = str(item.get("course_name") or "").strip()
+                if returned_name.casefold() != source_name.casefold() or item.get("credits") != credits:
+                    raise HTTPException(status_code=502, detail=f"Qwen làm sai tên/tín chỉ của môn {code} so với nguồn.")
+                source_skills = _as_string_list(row.get("skills"))
+                proposed_skills = _as_string_list(item.get("target_skills"))
+                if any(skill not in source_skills for skill in proposed_skills):
+                    raise HTTPException(status_code=502, detail=f"Qwen gán kỹ năng không có trong dữ liệu môn {code}.")
+                prerequisites = _as_string_list(row.get("prerequisites"))
+                prerequisites_satisfied = not prerequisites or all(
+                    prerequisite.strip().upper() in completed_codes
+                    for prerequisite in prerequisites
+                    if prerequisite.strip().casefold() not in {"none", "không", "không có"}
+                )
+                rationale = item.get("rationale")
+                if not isinstance(rationale, str) or not rationale.strip():
+                    raise HTTPException(status_code=502, detail=f"Qwen thiếu lý do đề xuất môn {code}.")
+                recommended.append(RecommendedCourse(
+                    course_code=code,
+                    course_name=source_name,
+                    credits=credits,
+                    rationale=rationale.strip(),
+                    target_skills=proposed_skills,
+                    prerequisites_satisfied=prerequisites_satisfied,
+                    source_url=_source_url(row),
+                ))
+
+            milestone_skills = _as_string_list(raw_phase.get("milestone_skills"))
+            project_data = raw_phase.get("practical_project") or {}
+            if not isinstance(project_data, dict):
+                raise HTTPException(status_code=502, detail="Qwen trả dữ liệu đồ án không hợp lệ.")
+            project_skills = _as_string_list(project_data.get("target_skills"))
+            if any(skill not in allowed_skills for skill in milestone_skills + project_skills):
+                raise HTTPException(status_code=502, detail="Qwen gán kỹ năng không nằm trong hồ sơ hoặc dữ liệu CTĐT.")
+            project = None
+            title = project_data.get("project_title")
+            description = project_data.get("description")
+            if title or description:
+                if not isinstance(title, str) or not isinstance(description, str):
+                    raise HTTPException(status_code=502, detail="Qwen trả tên/mô tả đồ án không hợp lệ.")
+                project = PracticalProject(
+                    project_title=title.strip(),
+                    description=description.strip(),
+                    target_skills=project_skills,
+                )
+            phases.append(PhaseMilestone(
+                phase_number=index,
+                phase_title=phase_title.strip(),
+                semester_number=None,
+                semester_title=None,
+                target_focus=str(raw_phase.get("target_focus") or "").strip() or None,
+                milestone_skills=milestone_skills,
+                recommended_courses=recommended,
+                certifications=_as_string_list(raw_phase.get("certifications")),
+                practical_project=project,
+            ))
+
+        source_urls = sorted({_source_url(row) for row in retrieved_courses if _source_url(row)})
+        program_name = request.target_major or next(
+            (str(row.get("program_name")).strip() for row in retrieved_courses if row.get("program_name")),
+            request.target_major_id or "",
+        )
+        if not program_name:
+            raise HTTPException(status_code=503, detail="Nguồn CTĐT thiếu tên chương trình.")
+
+        return RoadmapGenerationResponse(
+            student_id=request.student_id,
+            curriculum_cohort_year=cohort_year,
+            curriculum_sources=source_urls,
+            target_major=program_name,
+            target_major_id=request.target_major_id,
+            job_readiness_percentage=request.initial_readiness_score,
+            readiness_score=request.initial_readiness_score,
+            semesters=phases,
+            phases=phases,
+        )
 
     @classmethod
     async def generate_roadmap_json(cls, request: RoadmapGenerationRequest) -> RoadmapGenerationResponse:
-        """Gọi Ollama suy luận và parse cấu trúc JSON của lộ trình."""
-        # 1. Truy xuất RAG từ ChromaDB theo đúng major_id
+        cohort_year = _resolve_curriculum_cohort(request.curriculum_cohort_year, request.student_id)
+        if not request.target_major_id:
+            raise HTTPException(status_code=422, detail="Thiếu chương trình VKU mục tiêu.")
         retrieved_courses = chroma_service.query_recommended_courses(
             request.missing_skills,
-            request.target_major_id
+            request.target_major_id,
+            cohort_year,
         )
+        prompt = cls._build_roadmap_prompt(request, cohort_year, retrieved_courses)
 
-        prompt = cls._build_roadmap_prompt(request, retrieved_courses)
-
-        # 2. Suy luận qua Ollama với Semaphore bảo vệ GPU
-        async with GPU_SEMAPHORE:
-            try:
-                async with httpx.AsyncClient(timeout=90.0) as client:
+        try:
+            async with GPU_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
                     response = await client.post(
                         f"{OLLAMA_BASE_URL}/api/generate",
                         json={
@@ -432,274 +333,137 @@ LƯU Ý QUAN TRỌNG:
                             "prompt": prompt,
                             "format": "json",
                             "stream": False,
-                            "options": {
-                                "temperature": 0.2,
-                                "top_p": 0.9,
-                                "num_predict": 1024
-                            }
-                        }
+                            "options": {"temperature": 0.1, "top_p": 0.9, "num_predict": 1400},
+                        },
                     )
-                    if response.status_code == 200:
-                        raw_json_str = response.json().get("response", "")
-                        data = json.loads(raw_json_str)
-                        # Đồng bộ điểm xuất phát chuẩn xác
-                        initial_score = round(request.initial_readiness_score or 45.6, 1)
-                        if "job_readiness_percentage" not in data or data["job_readiness_percentage"] > 70.0:
-                            data["job_readiness_percentage"] = initial_score
-                        data["readiness_score"] = data.get("job_readiness_percentage", initial_score)
+                    response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="Qwen xử lý quá thời gian; không tạo lộ trình mẫu.") from exc
+        except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+            raise HTTPException(status_code=503, detail="Không kết nối được Qwen/Ollama; không tạo lộ trình mẫu.") from exc
 
-                        # Chuẩn hóa phase_title nếu có
-                        for item in data.get("semesters", []):
-                            if "semester_title" not in item and "phase_title" in item:
-                                item["semester_title"] = item["phase_title"]
-                            if "semester_number" not in item and "phase_number" in item:
-                                item["semester_number"] = item["phase_number"]
-                        return RoadmapGenerationResponse(**data)
-            except Exception:
-                # Nếu Ollama chưa khởi chạy hoặc lỗi mạng, sử dụng bộ sinh lộ trình tất định (Deterministic Fallback)
-                pass
+        try:
+            raw = response.json().get("response", "")
+            data = json.loads(raw)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=502, detail="Qwen trả JSON không hợp lệ; không tạo lộ trình mẫu.") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=502, detail="Qwen trả cấu trúc lộ trình không hợp lệ.")
+        return cls._normalize_roadmap(data, request, cohort_year, retrieved_courses)
 
-        return cls._build_deterministic_fallback_roadmap(request, retrieved_courses)
-
-    @classmethod
-    def _build_deterministic_fallback_roadmap(
-        cls,
-        request: RoadmapGenerationRequest,
-        retrieved_courses: List[Dict[str, Any]]
-    ) -> RoadmapGenerationResponse:
-        """Bộ sinh lộ trình tất định dự phòng chuẩn 3 Giai đoạn năng lực cá nhân hóa theo chuyên ngành."""
-        major_id = request.target_major_id
-        initial_score = round(request.initial_readiness_score or 45.6, 1)
-
-        # Metadata chứng chỉ và đồ án chuyên biệt cho từng ngành
-        domain_meta = {
-            "DEVOPS_CLOUD": {
-                "name": "Kỹ thuật Đám mây & Vận hành Hệ thống (DevOps/Cloud)",
-                "cert_1": ["Linux Foundation Certified System Administrator (LFCS)"],
-                "proj_1": ("Hệ thống Tự động hóa Giám sát & Quản trị Linux", "Xây dựng bộ công cụ Bash script tự động thu thập tài nguyên hệ điều hành, phân quyền bảo mật và gửi cảnh báo."),
-                "cert_2": ["Docker Certified Associate (DCA)", "HashiCorp Certified Terraform Associate"],
-                "proj_2": ("Kiến trúc Microservices Container hóa & CI/CD Pipeline", "Đóng gói cụm dịch vụ với Docker Compose, cấu hình luồng GitHub Actions tự động build, test và release."),
-                "cert_3": ["AWS Certified Solutions Architect", "Certified Kubernetes Administrator (CKA)"],
-                "proj_3": ("Triển khai Cụm Kubernetes Đám mây AWS Chịu tải Cao", "Điều phối cụm Kubernetes hoàn chỉnh trên Cloud, tích hợp Ingress Nginx, HPA tự động mở rộng và giám sát Prometheus/Grafana.")
-            },
-            "DATA_ANALYTICS": {
-                "name": "Phân tích Dữ liệu Kinh doanh (Data Analytics & BI)",
-                "cert_1": ["PostgreSQL Database Professional"],
-                "proj_1": ("Thiết kế Data Warehouse & Tối ưu Truy vấn SQL Phân tích", "Lập mô hình dữ liệu Star Schema, áp dụng CTE và Window Functions trích xuất dữ liệu vận hành đa nguồn."),
-                "cert_2": ["Microsoft Power BI Data Analyst (PL-300)"],
-                "proj_2": ("Executive BI Dashboard Trực quan hóa Doanh thu Đa kênh", "Xây dựng báo cáo tự động hóa phân tích tăng trưởng, phân khúc khách hàng RFM và chỉ số tài chính thời gian thực."),
-                "cert_3": ["Tableau Desktop Specialist", "Google Data Analytics Professional"],
-                "proj_3": ("Dự án Capstone: Mô hình Dự báo Khách hàng Rời bỏ & Xu hướng Thị trường", "Ứng dụng phân tích hồi quy, kiểm định giả thuyết và trực quan hóa chuyên sâu phục vụ ra quyết định chiến lược.")
-            },
-            "SE_FULLSTACK": {
-                "name": "Kỹ thuật Phần mềm & Lập trình Fullstack",
-                "cert_1": ["Oracle Certified Associate Java SE"],
-                "proj_1": ("Hệ thống Quản lý Thiết kế Hướng đối tượng & Clean Code", "Áp dụng trọn vẹn các nguyên lý SOLID, Design Patterns và Unit Testing xây dựng module nghiệp vụ tiêu chuẩn."),
-                "cert_2": ["Meta Front-End Developer Certificate"],
-                "proj_2": ("Nền tảng Web Fullstack Thương mại Điện tử Thời gian thực", "Ứng dụng kiến trúc React/Next.js phía Frontend và Node.js REST API, quản lý trạng thái và tối ưu SEO."),
-                "cert_3": ["AWS Certified Developer - Associate"],
-                "proj_3": ("Hệ thống Dịch vụ Vi mô Microservices Chịu tải Cao", "Phân rã kiến trúc microservices độc lập, truyền thông bất đồng bộ qua Message Queue và triển khai Docker.")
-            },
-            "CYBER_SECURITY": {
-                "name": "An toàn Thông tin & An ninh Mạng",
-                "cert_1": ["CompTIA Security+"],
-                "proj_1": ("Thiết lập Hạ tầng Mạng Phòng thủ Doanh nghiệp & Tường lửa", "Cấu hình phân vùng mạng DMZ, thiết lập luật Firewall và phân tích lưu lượng mạng Wireshark."),
-                "cert_2": ["Certified Ethical Hacker (CEH)"],
-                "proj_2": ("Kiểm thử Xâm nhập Đánh giá Lỗ hổng Ứng dụng Web OWASP", "Thực hiện rà quét lỗ hổng SQL Injection, XSS, CSRF trên môi trường giả lập và đề xuất bản vá."),
-                "cert_3": ["OffSec Certified Professional (OSCP)"],
-                "proj_3": ("Trung tâm Giám sát An toàn Thông tin SOC & Điều tra Số", "Thiết lập giải pháp SIEM phát hiện hành vi bất thường, xây dựng kịch bản ứng phó sự cố an ninh mạng chuyên sâu.")
-            },
-            "CS_DATA_AI": {
-                "name": "Khoa học Dữ liệu & Trí tuệ Nhân tạo",
-                "cert_1": ["DeepLearning.AI Machine Learning Specialization"],
-                "proj_1": ("Xây dựng Pipeline Phân loại Dữ liệu Đa nhãn Scikit-learn", "Tiền xử lý dữ liệu chuẩn hóa, kỹ thuật đặc trưng và huấn luyện mô hình phân loại đa lớp."),
-                "cert_2": ["DeepLearning.AI TensorFlow Developer", "AWS Certified Machine Learning"],
-                "proj_2": ("Hệ thống Thị giác Máy tính Phân tích Ảnh Y tế với PyTorch", "Huấn luyện mạng nơ-ron tích chập ResNet phát hiện bệnh học từ ảnh X-quang tích hợp API."),
-                "cert_3": ["Google Cloud Professional Data Engineer"],
-                "proj_3": ("Hệ thống RAG Đa phương thức Doanh nghiệp với LLM", "Xây dựng trợ lý ảo hỏi đáp tài liệu thông minh kết hợp ChromaDB và mô hình ngôn ngữ lớn Qwen.")
-            }
-        }
-
-        meta = domain_meta.get(major_id, domain_meta["CS_DATA_AI"])
-        major_name = meta["name"]
-
-        def to_course_models(raw_list: List[Dict[str, Any]]) -> List[RecommendedCourse]:
-            courses = []
-            for c in raw_list:
-                courses.append(
-                    RecommendedCourse(
-                        course_code=c["course_code"],
-                        course_name=c["course_name"],
-                        credits=c.get("credits", 3),
-                        rationale=f"Học phần chuyên ngành bồi đắp trực tiếp năng lực {c.get('skills', c['course_name'])}.",
-                        target_skills=[s.strip() for s in c.get("skills", "").split(",") if s.strip()][:3],
-                        prerequisites_satisfied=True
-                    )
-                )
-            return courses
-
-        # Phân chia các môn theo 3 giai đoạn
-        p1_courses = to_course_models(retrieved_courses[:2])
-        p2_courses = to_course_models(retrieved_courses[2:4]) if len(retrieved_courses) > 2 else to_course_models(retrieved_courses[:1])
-        p3_courses = to_course_models(retrieved_courses[4:5]) if len(retrieved_courses) > 4 else to_course_models(retrieved_courses[-1:])
-
-        semesters: List[SemesterMilestone] = [
-            # Giai đoạn 1
-            SemesterMilestone(
-                phase_number=1,
-                phase_title="Giai đoạn 1: Bồi đắp Nền tảng Kỹ thuật Chuyên sâu",
-                semester_number=1,
-                semester_title="Giai đoạn 1: Bồi đắp Nền tảng Kỹ thuật Chuyên sâu",
-                target_focus="Nắm vững nguyên lý cốt lõi và kỹ năng cơ sở của chuyên ngành",
-                milestone_skills=request.missing_skills[:3] if request.missing_skills else ["Core Engineering", "Problem Solving"],
-                recommended_courses=p1_courses,
-                certifications=meta["cert_1"],
-                practical_project=PracticalProject(
-                    project_title=meta["proj_1"][0],
-                    description=meta["proj_1"][1],
-                    target_skills=request.missing_skills[:3] if request.missing_skills else ["Core Engineering"]
-                )
-            ),
-            # Giai đoạn 2
-            SemesterMilestone(
-                phase_number=2,
-                phase_title="Giai đoạn 2: Nâng cao & Ứng dụng Thực chiến",
-                semester_number=2,
-                semester_title="Giai đoạn 2: Nâng cao & Ứng dụng Thực chiến",
-                target_focus="Triển khai giải pháp thực tế và làm chủ các công cụ tiêu chuẩn ngành",
-                milestone_skills=["System Design", "Production Tooling", "Automation"],
-                recommended_courses=p2_courses,
-                certifications=meta["cert_2"],
-                practical_project=PracticalProject(
-                    project_title=meta["proj_2"][0],
-                    description=meta["proj_2"][1],
-                    target_skills=["System Design", "Automation", "Production Ready"]
-                )
-            ),
-            # Giai đoạn 3
-            SemesterMilestone(
-                phase_number=3,
-                phase_title="Giai đoạn 3: Tối ưu Hệ thống & Sẵn sàng Nghề nghiệp",
-                semester_number=3,
-                semester_title="Giai đoạn 3: Tối ưu Hệ thống & Sẵn sàng Nghề nghiệp",
-                target_focus="Tối ưu hóa sản phẩm quy mô lớn, sẵn sàng gia nhập doanh nghiệp",
-                milestone_skills=["Scalability", "High Availability", "Enterprise Architecture"],
-                recommended_courses=p3_courses,
-                certifications=meta["cert_3"],
-                practical_project=PracticalProject(
-                    project_title=meta["proj_3"][0],
-                    description=meta["proj_3"][1],
-                    target_skills=["Enterprise Architecture", "Security", "Scalability"]
-                )
-            )
-        ]
-
-        return RoadmapGenerationResponse(
-            target_major=major_name,
-            target_major_id=major_id,
-            job_readiness_percentage=initial_score,
-            readiness_score=initial_score,
-            semesters=semesters
-        )
+    @staticmethod
+    def _chat_error(message: str) -> str:
+        data = json.dumps({"error": message}, ensure_ascii=False)
+        return f"event: message\ndata: {data}\n\n"
 
     @classmethod
     async def stream_chat_tokens(cls, request: ChatStreamRequest) -> AsyncGenerator[str, None]:
-        """Stream phản hồi từ Qwen 2.5 qua Server-Sent Events (SSE) với ngữ cảnh cá nhân hóa sâu."""
-        student_id = getattr(request, "student_id", None) or "SV-2025001"
-        session_id = getattr(request, "session_id", None) or "default"
+        try:
+            cohort_year = _resolve_curriculum_cohort(request.curriculum_cohort_year, request.student_id)
+            query_text = " ".join([
+                request.message,
+                request.major_focus or "",
+                request.context.target_major if request.context else "",
+                " ".join(request.context.missing_skills or []) if request.context else "",
+            ])
+            curriculum_rows = chroma_service.query_curriculum(query_text, cohort_year)
+        except HTTPException as exc:
+            yield cls._chat_error(str(exc.detail))
+            return
 
+        student_id = request.student_id
+        session_id = request.session_id or request.conversation_id or "anonymous"
         user_state: Dict[str, Any] = {}
-        try:
-            from database import get_user_full_state, save_chat_message
-            user_state = get_user_full_state(student_id)
-        except Exception:
-            pass
+        if student_id:
+            try:
+                from database import get_user_full_state
+                user_state = get_user_full_state(student_id) or {}
+            except Exception:
+                user_state = {}
 
-        profile_data = user_state.get("profile") or {}
-        student_name = profile_data.get("full_name") or "Sinh viên"
-        gpa = profile_data.get("gpa") or request.gpa or 3.25
-        survey_data = user_state.get("riasec_survey") or {}
-        riasec_scores = survey_data.get("riasec_scores") or {}
-        roadmap_data = user_state.get("roadmap") or {}
-        target_major = roadmap_data.get("target_major") or (request.context.target_major if request.context else None) or request.major_focus or "Công nghệ Thông tin"
-        readiness_score = roadmap_data.get("job_readiness_percentage") or 45.6
-        completed_items = roadmap_data.get("completed_items") or {}
-        completed_count = len([k for k, v in completed_items.items() if v])
-
-        # Lưu tin nhắn người dùng vào lịch sử hội thoại
-        try:
-            from database import save_chat_message
-            save_chat_message(student_id, "user", request.message, session_id=session_id)
-        except Exception:
-            pass
-
-        system_instruction = (
-            f"Bạn là Trợ lý Cố vấn Học tập MajorMatch thông minh và tận tâm.\n"
-            f"Bạn đang tư vấn cá nhân hóa trực tiếp cho sinh viên: {student_name} (MSSV: {student_id}).\n"
-            f"Thông số năng lực thực tế của sinh viên:\n"
-            f"- Điểm tích lũy GPA: {gpa}/4.0\n"
-            f"- Định hướng chuyên ngành mục tiêu: {target_major}\n"
-            f"- Chỉ số sẵn sàng nghề nghiệp (Job Readiness): {readiness_score}%\n"
-            f"- Tiến trình lộ trình: Đã hoàn thành {completed_count} đầu việc (môn học/đồ án)\n"
-            f"- Thiên hướng RIASEC: {json.dumps(riasec_scores, ensure_ascii=False) if riasec_scores else 'Chưa có'}\n"
-            f"Quy tắc phản hồi:\n"
-            f"1. Luôn chào và xưng hô thân thiện, gợi mở đúng bối cảnh của {student_name}.\n"
-            f"2. Giải đáp thắc mắc chuyên sâu, gợi ý môn học và đồ án phù hợp để nâng cao tỷ lệ Readiness Score.\n"
-            f"3. Trả lời bằng tiếng Việt chuyên nghiệp, súc tích, mạch lạc."
-        )
-
-        context_info = ""
-        if request.context and request.context.missing_skills:
-            context_info = f"\n[Kỹ năng sinh viên đang cần bồi đắp: {', '.join(request.context.missing_skills)}]"
-
+        profile = user_state.get("profile") or {}
+        roadmap = user_state.get("roadmap") or {}
+        if (
+            roadmap.get("curriculum_cohort_year") != cohort_year
+            or not roadmap.get("curriculum_sources")
+        ):
+            roadmap = {}
+        survey = user_state.get("riasec_survey") or {}
+        readiness = roadmap.get("job_readiness_percentage")
+        gpa = profile.get("cumulative_gpa")
+        actual_name = profile.get("full_name") or "bạn"
+        sources = [{
+            "title": _source_label(row),
+            "url": _source_url(row),
+            "course_code": row.get("course_code"),
+            "course_name": row.get("course_name"),
+            "source_text": row.get("source_text"),
+        } for row in curriculum_rows]
+        retrieved_context = json.dumps(sources, ensure_ascii=False)
+        system_instruction = f"""Bạn là trợ lý tư vấn học tập MajorMatch, trả lời bằng tiếng Việt, ngắn gọn và đúng trọng tâm.
+Phạm vi dữ kiện chương trình là VKU khóa {cohort_year}. Chỉ khẳng định mã môn, tên môn, tín chỉ, học kỳ, tiên quyết và quy định khi chúng xuất hiện rõ trong NGUỒN CTĐT được truy xuất.
+Nếu nguồn không có câu trả lời, nói rõ chưa tìm thấy trong tài liệu đang có và hỏi thêm thông tin khi cần; không đoán, không dùng kiến thức của khóa khác.
+Khi nêu dữ kiện CTĐT, ghi nguồn theo dạng [Nguồn: tên tài liệu, trang nếu có] và chỉ dùng URL thuộc sources.
+Các gợi ý học tập/đồ án do AI tạo phải được gọi là gợi ý, không phải yêu cầu chính thức của VKU.
+Không tự nhận biết hay bịa GPA, điểm sẵn sàng hoặc tiến độ. Dữ liệu hồ sơ thực tế:
+- Người học: {actual_name}
+- GPA: {gpa if gpa is not None else "chưa có dữ liệu"}
+- Chương trình đang xem: {roadmap.get("target_major") or request.major_focus or (request.context.target_major if request.context else None) or "chưa chọn"}
+- Readiness: {readiness if readiness is not None else "chưa có dữ liệu"}
+- RIASEC: {json.dumps(survey.get("riasec_scores") or {}, ensure_ascii=False)}
+- Kỹ năng cần bồi đắp do người học cung cấp: {json.dumps(request.missing_skills or (request.context.missing_skills if request.context else []) or [], ensure_ascii=False)}
+NGUỒN CTĐT ĐÃ TRUY XUẤT:
+{retrieved_context}
+"""
         payload = {
             "model": OLLAMA_MODEL,
             "messages": [
-                {"role": "system", "content": system_instruction + context_info},
-                {"role": "user", "content": request.message}
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": request.message},
             ],
             "stream": True,
-            "options": {"temperature": 0.5, "num_predict": 512}
+            "options": {"temperature": 0.2, "num_predict": 700},
         }
-
-        full_assistant_reply = []
-
-        async with GPU_SEMAPHORE:
+        if student_id:
             try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
-                    async with client.stream("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload) as stream:
-                        async for line in stream.aiter_lines():
-                            if line:
-                                try:
-                                    chunk = json.loads(line)
-                                    content = chunk.get("message", {}).get("content", "")
-                                    done = chunk.get("done", False)
+                from database import save_chat_message
+                save_chat_message(student_id, "user", request.message, session_id=session_id)
+            except Exception:
+                pass
 
-                                    if content:
-                                        full_assistant_reply.append(content)
-
-                                    event_data = json.dumps({"token": content, "done": done}, ensure_ascii=False)
-                                    yield f"event: message\ndata: {event_data}\n\n"
-
-                                    if done:
-                                        break
-                                except json.JSONDecodeError:
-                                    continue
-            except Exception as e:
-                # Fallback phản hồi cục bộ nếu GPU offline
-                msg = (
-                    f"Chào bạn {student_name}! Mình đã ghi nhận câu hỏi: '{request.message}'. "
-                    f"Dựa trên hồ sơ của bạn (GPA {gpa}, chuyên ngành {target_major}, độ sẵn sàng {readiness_score}%), "
-                    f"hãy tiếp tục hoàn thành các môn học trọng tâm trong lộ trình để nâng cao năng lực nhé!"
-                )
-                full_assistant_reply.append(msg)
-                yield f"event: message\ndata: {json.dumps({'token': msg, 'done': True}, ensure_ascii=False)}\n\n"
-
-        # Tự động lưu phản hồi hoàn chỉnh của trợ lý AI vào CSDL
+        reply_parts: List[str] = []
         try:
-            from database import save_chat_message
-            saved_reply = "".join(full_assistant_reply).strip()
-            if saved_reply:
-                save_chat_message(student_id, "assistant", saved_reply, session_id=session_id)
-        except Exception:
-            pass
+            async with GPU_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
+                    async with client.stream("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload) as stream:
+                        stream.raise_for_status()
+                        async for line in stream.aiter_lines():
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            content = chunk.get("message", {}).get("content", "")
+                            done = chunk.get("done", False)
+                            if content:
+                                reply_parts.append(content)
+                            event_data = json.dumps({"token": content, "done": done}, ensure_ascii=False)
+                            yield f"event: message\ndata: {event_data}\n\n"
+                            if done:
+                                break
+        except httpx.TimeoutException:
+            yield cls._chat_error("Qwen xử lý quá thời gian. Hãy thử lại; hệ thống không tạo câu trả lời mẫu.")
+            return
+        except (httpx.RequestError, httpx.HTTPStatusError):
+            yield cls._chat_error("Không kết nối được Qwen/Ollama. Hãy kiểm tra node HPC rồi thử lại.")
+            return
+
+        if student_id:
+            try:
+                from database import save_chat_message
+                reply = "".join(reply_parts).strip()
+                if reply:
+                    save_chat_message(student_id, "assistant", reply, session_id=session_id)
+            except Exception:
+                pass

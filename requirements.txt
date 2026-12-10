@@ -13,3 +13,7 @@ python-multipart>=0.0.9
 sse-starlette>=2.0.0
 python-dotenv>=1.0.1
 
+
+# In-memory PDF rasterization for local Tesseract OCR
+pypdfium2>=4.30,<6
+Pillow>=10,<13

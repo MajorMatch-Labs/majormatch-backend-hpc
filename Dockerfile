@@ -32,6 +32,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Cài đặt thư viện phụ thuộc hệ thống cho xử lý PDF
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
+    tesseract-ocr tesseract-ocr-eng tesseract-ocr-vie \
     && rm -rf /var/lib/apt/lists/*
 
 # Tạo tài khoản non-root (appuser:1001) theo chuẩn an ninh

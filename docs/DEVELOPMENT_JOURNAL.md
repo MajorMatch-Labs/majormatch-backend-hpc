@@ -78,3 +78,15 @@
 - Triển khai trên EC2 có snapshot SQLite, bản sao mã cũ, kiểm tra health và khôi phục mã khi khởi động thất bại.
 - Sửa lỗi cú pháp trong gateway; bỏ mật khẩu admin mặc định và loại bảng `users` khỏi API duyệt bảng quản trị chưa có kiểm soát truy cập.
 
+
+
+### 2026-12-02 — Evidence-only CV ingestion
+- Read text per PDF page with pypdf/pdfplumber; OCR scanned pages locally with Tesseract (Vietnamese/English), rasterizing pages in memory through PDFium. Maximum 10 MB / 20 pages; bounded OCR time and page resolution.
+- Preserve actual GPA/credit/course evidence. Canonical skill aliases match punctuation (C++, C#, Node.js), avoid Java/JavaScript substring collisions and simple explicit negations. Do not infer AWS/Java/tools from generic course titles.
+- Remove upload and assessment mock/template fallback at the cloud gateway. Propagate validation errors and return 503/504 when HPC/OCR is unavailable. Forward the caller's student_id; anonymous extraction does not write a default student's profile.
+- Add optional extraction_method, warnings and missing_fields to the existing profile contract. Missing GPA stays null through persistence and roadmap requests. UI displays partial-extraction warnings.
+- This change does not train a new classifier, certify OCR accuracy or prove inferred skill proficiency. Other roadmap/chat fallback behavior is outside this CV ingestion change.
+- Verification commands and outcomes are recorded in the task response; fixtures are synthetic and contain no real learner data.
+- Verified: 25 Python ingestion/transport tests, 81 frontend tests, TypeScript checking, Next.js production build and gateway smoke checks passed. Synthetic extracted CV evidence also passed into the project's actual skill assessment function.
+- Deployed the gateway, Joy 3 HTTP error framing fix and client build. Public end-to-end probes passed for text PDF (200), scanned PDF/OCR (200), corrupt PDF (422) and unrelated document (422); error responses create no profile. Health reported HPC and Ollama online after deployment.
+- EC2 temporarily stopped responding during client rollout and recovered; the candidate container is stopped, the previous client container is retained for rollback. The exact cause of the interruption was not established.

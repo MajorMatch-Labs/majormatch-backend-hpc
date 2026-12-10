@@ -1,0 +1,7 @@
+# VKU curriculum source collection
+
+Collect the official curriculum separately for each program and cohort listed in the [VKU program catalog](https://daotao.vku.udn.vn/chuong-trinh-dao-tao/1.html). The catalog currently shows IT cohorts 2017–2025, AI cohorts 2023–2025, and Communication Technology cohorts 2024–2025; verify the catalog again before each import because offerings can change.
+
+The runtime expects records in `vku_official_curricula_v1` with metadata keys `cohort_year` (integer), `program_id`, `program_name`, `course_code`, `course_name`, `credits`, `prerequisites`, `skills` (only when explicit in the source), `source_url`, `source_title`, and `page`. `program_id` is the reviewed MajorMatch program ID used by the roadmap API; preserve the official program/direction name separately in `program_name` and keep the mapping rationale in the source review log. The indexed document text must preserve the original course row and source context.
+
+`curriculum_records.template.csv` is header-only. It is not a course dataset. After review, import with `python scripts/import_vku_curriculum.py <reviewed.csv>` from `backend-hpc/`. Importing requires a complete source document, human review, and a recorded cohort/program coverage count. The official 2023 IT PDF currently reviewed in `docs/VKU_2023_COURSE_EVIDENCE.md` contains only two evidence rows in this workspace and is not a complete cohort corpus.

@@ -77,3 +77,11 @@ Lộ trình triển khai Backend HPC được chia thành 6 bước tuần tự,
 - [ ] Bảo vệ các API quản trị và hồ sơ bằng xác thực phía server trước khi dùng dữ liệu sinh viên thật.
 - [ ] Giám sát dung lượng ổ đĩa, chính sách giữ bản backup và kiểm thử khôi phục dữ liệu định kỳ.
 
+
+
+## Evidence-only document ingestion — 2026-12-02
+- [x] Replace fail-to-success upload/assessment fallback with actionable errors.
+- [x] Extract full-document PDF text and support local Vietnamese/English OCR.
+- [x] Preserve unknown GPA and disclose missing fields; forward the correct learner ID.
+- [ ] Evaluate OCR/extraction recall against a consented, annotated real-CV dataset; synthetic regression tests are not an accuracy benchmark.
+- Runtime: install Tesseract with vie+eng language data, pypdfium2 and Pillow. Optional OCR_TESSDATA_DIR / TESSERACT_CMD / OCR_LANGUAGES select local resources. No CV text is sent to a cloud OCR service.

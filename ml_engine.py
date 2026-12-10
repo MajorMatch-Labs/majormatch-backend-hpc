@@ -5,6 +5,7 @@ xếp hạng độ phù hợp chuyên ngành và tính toán tọa độ biểu 
 """
 
 from typing import List, Dict, Tuple, Any, Optional
+import re
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -30,7 +31,7 @@ CORE_SKILLS: List[str] = [
     
     # 2. Lập trình & Kỹ thuật Phần mềm (Software Development)
     "Python", "C++", "Java", "TypeScript", "JavaScript", "Go", "OOP", "Design Patterns",
-    "Functional Programming", "Unit Testing", "Git", "Software Architecture", "Clean Code",
+    "Functional Programming", "Unit Testing", "Git", "Software Architecture", "Clean Code", "Mobile App Development",
     
     # 3. Hệ thống, Mạng & DevOps (Systems, Network & Infrastructure)
     "Operating Systems", "Linux", "Computer Networks", "TCP/IP", "Docker", "Kubernetes",
@@ -54,6 +55,11 @@ CORE_SKILLS: List[str] = [
 
 SKILL_TO_INDEX: Dict[str, int] = {skill: idx for idx, skill in enumerate(CORE_SKILLS)}
 DIMENSION: int = len(CORE_SKILLS)
+
+
+def contains_skill_name(text: str, skill_name: str) -> bool:
+    pattern = rf"(?<!\w){re.escape(skill_name)}(?!\w)"
+    return re.search(pattern, text, flags=re.IGNORECASE) is not None
 
 
 # =============================================================================
@@ -168,6 +174,15 @@ MAJOR_BENCHMARKS: Dict[str, Dict[str, Any]] = {
     }
 }
 
+RADAR_AXIS_SKILLS: Dict[str, List[str]] = {
+    "Core Technical": ["Python", "C++", "Java", "OOP", "Data Structures", "Operating Systems"],
+    "Domain Specialization": ["Machine Learning", "Deep Learning", "Docker", "Network Security", "Cloud Computing"],
+    "Algorithmic Thinking": ["Algorithms", "Complexity Theory", "Linear Algebra", "Probability & Statistics"],
+    "System Architecture": ["System Design", "Software Architecture", "Distributed Systems", "Database Design"],
+    "Industry Tools": ["Git", "Linux", "CI/CD", "PyTorch", "SQL", "PostgreSQL"],
+    "Soft Skills & Professionalism": ["Problem Solving", "Clean Code", "Communication", "Agile/Scrum"],
+}
+
 
 class MLEngine:
     """Bộ xử lý định lượng học máy tính toán Skill Gap và phân tích ma trận."""
@@ -204,7 +219,7 @@ class MLEngine:
                     user_vector[idx] = max(user_vector[idx], 8.0)
                 else:
                     for canonical_skill, idx in SKILL_TO_INDEX.items():
-                        if canonical_skill.lower() == s_clean.lower() or canonical_skill.lower() in s_clean.lower():
+                        if contains_skill_name(s_clean, canonical_skill):
                             user_vector[idx] = max(user_vector[idx], 7.5)
 
         return user_vector
@@ -256,15 +271,6 @@ class MLEngine:
         user_holland: Optional[HollandScores] = None
     ) -> List[RadarAxisItem]:
         """Tính toán tọa độ 6 trục biểu đồ Radar Chart kết hợp năng lực môn học và điểm khảo sát RIASEC."""
-        axis_mappings = {
-            "Core Technical": ["Python", "C++", "Java", "OOP", "Data Structures", "Operating Systems"],
-            "Domain Specialization": ["Machine Learning", "Deep Learning", "Docker", "Network Security", "Cloud Computing"],
-            "Algorithmic Thinking": ["Algorithms", "Complexity Theory", "Linear Algebra", "Probability & Statistics"],
-            "System Architecture": ["System Design", "Software Architecture", "Distributed Systems", "Database Design"],
-            "Industry Tools": ["Git", "Linux", "CI/CD", "PyTorch", "SQL", "PostgreSQL"],
-            "Soft Skills & Professionalism": ["Problem Solving", "Clean Code", "Communication", "Agile/Scrum"]
-        }
-
         # Trọng số RIASEC ảnh hưởng trực tiếp lên từng trục năng lực (thang điểm 1-5 chuyển sang 0-10)
         r_val = float(getattr(user_holland, "realistic", 3.0)) * 2.0 if user_holland else 6.0
         i_val = float(getattr(user_holland, "investigative", 3.0)) * 2.0 if user_holland else 6.0
@@ -284,7 +290,7 @@ class MLEngine:
 
         radar_items: List[RadarAxisItem] = []
 
-        for axis_name, skills in axis_mappings.items():
+        for axis_name, skills in RADAR_AXIS_SKILLS.items():
             bench_target = benchmark_axes.get(axis_name, 8.0)
 
             # Lấy trung bình điểm của người dùng trên các kỹ năng thuộc trục từ môn học
@@ -406,8 +412,15 @@ def process_skill_assessment(request: CalculateMatchRequest) -> CalculateMatchRe
                 tag_match_score = 1.0
                 break
 
-        # 4. Trọng số tổng hợp: 45% Nền tảng học tập + 40% Thiên hướng cá nhân + 15% Mục tiêu nghề
-        weighted_score = (0.45 * course_sim + 0.40 * holland_sim + 0.15 * tag_match_score) * 100.0
+        # 4. Trọng số tổng hợp:
+        # Nếu sinh viên có hồ sơ học thuật (bảng điểm hoặc kỹ năng bóc tách từ CV)
+        has_academic_profile = has_courses or has_skills
+        if has_academic_profile:
+            weighted_score = (0.45 * course_sim + 0.40 * holland_sim + 0.15 * tag_match_score) * 100.0
+        else:
+            # Chế độ thuần trắc nghiệm (Survey-Only Mode): Tính 100% qua bài trắc nghiệm RIASEC và thẻ mục tiêu
+            weighted_score = (0.75 * holland_sim + 0.25 * tag_match_score) * 100.0
+
         final_percentage = min(98.5, max(38.0, round(weighted_score, 1)))
 
         match_scores_raw.append((major_id, major_meta["name"], final_percentage, course_sim, holland_sim, tag_match_score))
@@ -433,7 +446,7 @@ def process_skill_assessment(request: CalculateMatchRequest) -> CalculateMatchRe
             if not academic_evidence:
                 academic_evidence = [f"Môn {getattr(c, 'course_code', '')}: {getattr(c, 'grade_point', 0)}/4.0" for c in request.courses[:3]]
         else:
-            academic_evidence = ["Chưa ghi nhận bảng điểm môn học chính quy; điểm số được ước lượng từ năng lực tương đương."]
+            academic_evidence = ["Đánh giá thuần theo bài khảo sát trắc nghiệm tâm lý & nghề nghiệp RIASEC (chưa có bảng điểm)."]
 
         # Bằng chứng RIASEC
         top_riasec = sorted(
@@ -456,7 +469,7 @@ def process_skill_assessment(request: CalculateMatchRequest) -> CalculateMatchRe
         if has_skills:
             for s in request.detected_skills:
                 for canonical_skill in m_meta["key_skills"]:
-                    if canonical_skill.lower() == s.lower() or canonical_skill.lower() in s.lower():
+                    if contains_skill_name(s, canonical_skill):
                         skills_evidence.append(f"Kỹ năng '{s}' được phát hiện trong CV/hồ sơ năng lực cá nhân")
                         break
         if not skills_evidence and m_skills.mastered_skills:
@@ -464,8 +477,14 @@ def process_skill_assessment(request: CalculateMatchRequest) -> CalculateMatchRe
         if not skills_evidence:
             skills_evidence = ["Đang trong quá trình tích lũy bộ công nghệ chuyên sâu theo khung năng lực chuẩn."]
 
+        has_academic_profile = has_courses or has_skills
+        if has_academic_profile:
+            summary_text = f"Ngành {m_name} đạt độ phù hợp {score}% do tương quan giữa nền tảng học thuật/kỹ năng ({round(c_sim * 100, 1)}%) và thiên hướng RIASEC ({round(h_sim * 100, 1)}%)."
+        else:
+            summary_text = f"Ngành {m_name} đạt độ phù hợp {score}% được phân tích thuần từ kết quả trắc nghiệm RIASEC ({round(h_sim * 100, 1)}%) và thẻ nghề nghiệp quan tâm."
+
         xai_expl = XAIExplanation(
-            summary=f"Ngành {m_name} đạt độ phù hợp {score}% do tương quan cao giữa nền tảng học thuật ({round(c_sim * 100, 1)}%) và thiên hướng tâm lý ({round(h_sim * 100, 1)}%).",
+            summary=summary_text,
             academic_factor=XAIFactorItem(
                 factor_name="Điểm số & Học phần nền tảng",
                 weight_percentage=40.0,

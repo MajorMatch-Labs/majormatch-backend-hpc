@@ -24,10 +24,16 @@ class CourseParsedItem(BaseModel):
 class ProfileData(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    cumulative_gpa: float = Field(..., ge=0.0, le=4.0, description="Điểm trung bình tích lũy", example=3.45)
-    total_credits: int = Field(..., ge=0, description="Tổng số tín chỉ đã tích lũy", example=45)
+    cumulative_gpa: Optional[float] = Field(None, ge=0.0, le=4.0, description="Điểm trung bình tích lũy", example=3.45)
+    total_credits: int = Field(0, ge=0, description="Tổng số tín chỉ đã tích lũy", example=45)
     courses: List[CourseParsedItem] = Field(default_factory=list, description="Danh sách môn học đã hoàn thành")
     detected_skills: List[str] = Field(default_factory=list, description="Danh sách kỹ năng bóc tách được")
+    is_valid_profile: bool = Field(True, description="Tài liệu có phải là bảng điểm/CV hợp lệ không")
+    document_type: str = Field("transcript", description="Phân loại: transcript, cv, hoặc unrelated")
+    summary: Optional[str] = Field(None, description="Tóm tắt dữ liệu đọc được")
+    extraction_method: str = Field("pdf_text", description="pdf_text, ocr hoặc mixed; trích xuất cục bộ")
+    missing_fields: List[str] = Field(default_factory=list, description="Thông tin không tìm thấy, không phải giá trị bằng không")
+    warnings: List[str] = Field(default_factory=list, description="Giới hạn cần người dùng kiểm tra")
 
 
 class TranscriptParsingResponse(BaseModel):
@@ -37,6 +43,8 @@ class TranscriptParsingResponse(BaseModel):
     status: str = Field("success", description="Trạng thái phân tích")
     parsing_duration_ms: float = Field(..., ge=0.0, description="Thời gian bóc tách (ms)")
     profile_data: ProfileData
+    document_type: Optional[str] = Field("transcript", description="Loại tài liệu")
+    is_valid_profile: Optional[bool] = Field(True, description="Tính hợp lệ của hồ sơ")
 
 
 # =============================================================================
@@ -64,7 +72,7 @@ class CourseInputAssessment(BaseModel):
 class CalculateMatchRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    student_id: Optional[str] = Field("SV-2025001", description="Mã số sinh viên định danh hồ sơ")
+    student_id: Optional[str] = Field(None, description="Mã số sinh viên định danh hồ sơ")
     holland_scores: HollandScores = Field(default_factory=HollandScores)
     target_career_tags: List[str] = Field(default_factory=list, description="Danh mục thẻ định hướng")
     courses: List[CourseInputAssessment] = Field(default_factory=list, description="Danh mục môn và điểm")
@@ -75,8 +83,9 @@ class RadarAxisItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     axis_name: str = Field(..., description="Tên trục năng lực")
-    user_score: float = Field(..., ge=0.0, le=10.0, description="Điểm số người dùng (thang 10)")
+    user_score: Optional[float] = Field(None, ge=0.0, le=10.0, description="Điểm từ minh chứng hồ sơ; null nếu chưa có minh chứng")
     benchmark_score: float = Field(..., ge=0.0, le=10.0, description="Điểm tiêu chuẩn ngành (thang 10)")
+    user_score_source: Optional[str] = Field(None, description="Căn cứ điểm hiện tại: hồ sơ, chưa tìm thấy, hoặc chưa có dữ liệu")
 
 
 class SkillBreakdown(BaseModel):
@@ -113,8 +122,16 @@ class MajorMatchRankItem(BaseModel):
 
     major_id: str = Field(..., description="Mã chuyên ngành")
     major_name: str = Field(..., description="Tên chuyên ngành đào tạo")
+    career_tag_id: Optional[str] = Field(None, description="Lĩnh vực người học đã chọn")
+    career_tag_label: Optional[str] = Field(None, description="Tên lĩnh vực người học đã chọn")
     match_percentage: float = Field(..., ge=0.0, le=100.0, description="Tỷ lệ phù hợp (%)")
     rank: int = Field(..., ge=1, description="Thứ hạng xếp loại")
+    description: Optional[str] = Field(None, description="Giải thích do mô hình AI tạo")
+    recommendation_scope_note: Optional[str] = Field(None, description="Giới hạn của ánh xạ lĩnh vực đến ngành trong cấu hình")
+    recommendation_source: Optional[str] = Field(None, description="Nguồn gợi ý")
+    benchmark_source: Optional[str] = Field(None, description="Nguồn cấu hình chuẩn ngành")
+    required_skills: List[str] = Field(default_factory=list, description="Kỹ năng theo cấu hình tham chiếu ngành")
+    profile_unmatched_skills: Optional[List[str]] = Field(None, description="Kỹ năng chưa tìm thấy trong hồ sơ; null khi không có minh chứng học thuật")
     radar_data: Optional[List[RadarAxisItem]] = None
     skill_gap: Optional[SkillBreakdown] = None
     xai_explanation: Optional[XAIExplanation] = None
@@ -126,6 +143,13 @@ class CalculateMatchResponse(BaseModel):
     top_matches: List[MajorMatchRankItem]
     radar_chart_data: List[RadarAxisItem]
     skill_breakdown: SkillBreakdown
+    selected_career_tags: List[str] = Field(default_factory=list)
+    recommendation_source: str = "AI-GENERATED"
+    recommendation_model: Optional[str] = None
+    analysis_basis: Optional[str] = None
+    academic_evidence_available: bool = False
+    target_career: Optional[str] = None
+    total_analyzed_majors: int = Field(0, ge=0)
 
 
 # =============================================================================
@@ -135,12 +159,12 @@ class CalculateMatchResponse(BaseModel):
 class RoadmapGenerationRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    student_id: Optional[str] = Field("SV-2025001", description="Mã số sinh viên định danh hồ sơ")
-    target_major_id: Optional[str] = Field("DEVOPS_CLOUD", description="Mã chuyên ngành mục tiêu", example="CS_DATA_AI")
+    student_id: Optional[str] = Field(None, description="Mã số sinh viên định danh hồ sơ")
+    curriculum_cohort_year: Optional[int] = Field(None, ge=2000, le=2099, description="Năm khóa CTĐT VKU")
+    target_major_id: Optional[str] = Field(None, description="Mã chương trình/định hướng mục tiêu")
     target_major: Optional[str] = Field(None, description="Tên chuyên ngành mục tiêu")
     missing_skills: List[str] = Field(default_factory=list, description="Danh sách kỹ năng cần bù đắp")
     completed_course_codes: List[str] = Field(default_factory=list, description="Mã các môn đã hoàn thành")
-    current_semester: Optional[int] = Field(4, description="Học kỳ hiện tại của sinh viên")
     cumulative_gpa: Optional[float] = Field(None, description="Điểm trung bình tích lũy hiện tại")
     initial_readiness_score: Optional[float] = Field(None, description="Điểm tiềm năng ban đầu từ phân tích Skill Gap")
 
@@ -154,6 +178,7 @@ class RecommendedCourse(BaseModel):
     rationale: str = Field(..., description="Lý do đề xuất môn này")
     target_skills: List[str] = Field(default_factory=list, description="Kỹ năng cụ thể học phần cung cấp")
     prerequisites_satisfied: bool = Field(True, description="Điều kiện tiên quyết đã thỏa mãn")
+    source_url: Optional[str] = Field(None, description="Nguồn CTĐT chính thức của học phần")
 
 
 class PracticalProject(BaseModel):
@@ -186,9 +211,11 @@ class RoadmapGenerationResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     student_id: Optional[str] = Field(None, description="Mã số sinh viên sở hữu lộ trình")
+    curriculum_cohort_year: Optional[int] = None
+    curriculum_sources: List[str] = Field(default_factory=list)
     target_major: str = Field(..., description="Tên chuyên ngành mục tiêu")
     target_major_id: Optional[str] = None
-    job_readiness_percentage: float = Field(..., ge=0.0, le=100.0, description="Tỷ lệ sẵn sàng nghề nghiệp")
+    job_readiness_percentage: Optional[float] = Field(None, ge=0.0, le=100.0, description="Không có điểm giả khi chưa được tính")
     readiness_score: Optional[float] = None
     semesters: List[PhaseMilestone] = Field(default_factory=list)
     phases: Optional[List[PhaseMilestone]] = None
@@ -198,7 +225,7 @@ class RoadmapGenerationResponse(BaseModel):
 class UpdateProgressRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    student_id: Optional[str] = Field("SV-2025001", description="Mã số sinh viên")
+    student_id: Optional[str] = Field(None, description="Mã số sinh viên")
     completed_items: Dict[str, bool] = Field(default_factory=dict, description="Trạng thái checkbox các môn/đồ án")
     readiness_score: Optional[float] = Field(None, ge=0.0, le=100.0, description="Điểm Job Readiness mới")
 
@@ -219,8 +246,9 @@ class ChatStreamRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     conversation_id: Optional[str] = Field(default_factory=lambda: "conv-default", description="ID phiên trò chuyện")
-    student_id: Optional[str] = Field(default="SV-2025001", description="Mã số sinh viên định danh")
-    session_id: Optional[str] = Field(default="default", description="ID phiên hội thoại cố vấn")
+    student_id: Optional[str] = Field(None, description="Mã số sinh viên định danh")
+    curriculum_cohort_year: Optional[int] = Field(None, ge=2000, le=2099, description="Năm khóa CTĐT VKU")
+    session_id: Optional[str] = Field(None, description="ID phiên hội thoại cố vấn")
     message: str = Field(..., min_length=1, description="Nội dung câu hỏi của người dùng")
     context: Optional[ChatContext] = None
     major_focus: Optional[str] = None
