@@ -17,7 +17,7 @@ Status: implementation is in progress; no training run or runtime verification i
 - Added `backend-hpc/data_sources/` with separate `international-career/` and `vku-curricula/` subfolders.
 - Recorded O*NET 31.0, CC BY 4.0 requirements, ESCO v1.2.1, VKU catalog cohort coverage, and the 2023 IT curriculum source.
 - Added empty/header-only templates. They contain no synthetic occupation or course records.
-- Source retrieval in the shell was unavailable in this environment (DNS lookup for `www.onetcenter.org` failed). Therefore no raw source data, row counts, checksums, or fine-tuning corpus have been fabricated or claimed.
+- O*NET retrieval in the shell was unavailable at that time (DNS lookup for `www.onetcenter.org` failed). No O*NET rows, reviewed crosswalk, or fine-tuning corpus were fabricated or claimed. VKU document collection is recorded separately in `data_sources/vku-curricula/DATA_COLLECTION_LOG.md`.
 
 ## Step 3 — Separate course evidence from career taxonomy
 
@@ -55,3 +55,15 @@ Status: implementation is in progress; no training run or runtime verification i
   - Infra subtree: `4c47aa54120fb7259906782fd93d5c38b054711a` → `MajorMatch-Cloud-Infra`.
   - Full parent monorepo: `8ff72f6fd3313fc988f8304fa9d9f784c85b5ad8` → `MajorMatch`.
 - A post-push `git ls-remote` read-back could not run because local DNS lookup setup failed (`getaddrinfo() thread failed to start`); publication status above is based on the successful push responses. The personal mirror was not pushed.
+
+## Step 7 — Gather official VKU curriculum documents (2026-12-11)
+
+- Initial acquisition covered the five computing programs considered at that point. It was superseded by the full-catalog source audit in Step 8; see `data_sources/vku-curricula/DATA_COLLECTION_LOG.md` for the authoritative totals.
+
+## Step 8 — Expand to full VKU curriculum sources (2026-12-11)
+
+- Expanded from the initial technical-only scope to VKU's 11 catalog program/code entries, following the user's scope that VKU curricula ground the advisor while international standards continue to guide interest matching.
+- Collected 49 catalog-linked PDFs and all 64 files in the linked official Drive tree. Page extraction/OCR covers 1,083 PDF pages; the Drive extractor processed 56 DOCX and 7 PDFs into 15,595 source-linked records, including 9,633 table rows. Raw documents and extracted text remain Git-ignored.
+- One Drive QTKD 2021 `.doc` was not converted because Word COM returned access denied. The official QTKD 2021 cohort PDF is collected and extracted separately; equality between the two sources is not assumed.
+- Source review found catalog/curriculum code discrepancies (including CNTT and AI) and no separate detailed course plan for `7480201DT` in the public Drive snapshot. Preserve source identifiers and tracks; resolve these gaps before canonical mapping or training. See `data_sources/vku-curricula/PROGRAM_CODE_REVIEW.md`.
+- No course records have been imported into Chroma, no synthetic or source-grounded Q&A set has been generated, and no fine-tuning has been run. Extraction metadata and coverage counts do not constitute human validation.
