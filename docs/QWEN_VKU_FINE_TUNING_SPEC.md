@@ -1,5 +1,7 @@
 # Qwen fine-tuning for VKU-focused advising
 
+Status: the QLoRA pipeline and held-out comparison script are implemented; a narrow, deterministic 1,200-example DOCX course-code/title dataset is prepared. These examples are machine-validated, not human-reviewed. An initial Python 3.14/PyTorch 2.13 run failed with a CUDA launch error; Transformers 5.27 also attempted an unverified third-party kernel and was stopped. The current retry uses Python 3.12/PyTorch 2.8 and pinned Transformers 5.13 without remote-code trust; it has passed 5/387 optimizer steps with interim loss 0.6303. No final adapter or evaluation is available yet. See [VKU_ASSISTANT_RAG_QLORA_SPEC.md](./VKU_ASSISTANT_RAG_QLORA_SPEC.md).
+
 ## Goal
 
 Fine-tune the current Qwen instruct model to answer VKU curriculum and MajorMatch advising questions across the supported VKU cohorts in concise, relevant Vietnamese. The model should distinguish verified VKU facts from international career-interest references, cite the supplied source context where available, and say when the source does not contain an answer.
@@ -30,6 +32,8 @@ Compare the base model, base model with retrieval, and fine-tuned model with the
 
 Do not claim the fine-tuned model is more accurate unless held-out results improve over the base-model baseline without increasing unsupported claims. Exact curriculum fields must match their source; questions not answerable from the supplied source must be declined or qualified. Model unavailability must continue to return an error rather than mock data.
 
-## Not yet authorized by this specification
+## Current readiness
 
-This document defines a training plan only. A model has not been fine-tuned, no training dataset has been assembled, and runtime model configuration must not be switched until the verified multi-cohort corpus, reviewed source-backed examples, compute environment, held-out evaluation, and artifact are ready. The current local GPU has 8 GB VRAM; feasibility for Qwen 7B QLoRA is not established and must be measured before committing to that run.
+The source collection is an acquisition/extraction snapshot, not an approved RAG corpus. The initial SFT experiment contains 1,200 automatically generated course-code/title examples copied from exact rows in official VKU Drive DOCX sources. Its labels are mechanically checked against source locators and hashes, but have not been reviewed by a person; it is only a narrow pipeline experiment, not a factual-accuracy result. The RTX 4060 has 8 GB VRAM; the runner uses constrained 4-bit QLoRA settings and checks available VRAM before starting. The Python 3.12/CUDA PyTorch training environment is active; no completed adapter is available yet.
+
+Never switch the runtime model until the held-out comparison in this specification is complete.

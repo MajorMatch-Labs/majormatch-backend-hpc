@@ -1,0 +1,36 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.local
+
+# Python environments and generated code
+.venv/
+.venv-qlora/
+__pycache__/
+*.py[cod]
+
+# Local model, vector-store, and training artifacts
+artifacts/
+chroma_local_storage/
+chromadata/
+ephemeral_data/
+tmp/hf-cache/
+tmp/qlora-training.log
+
+# Downloaded VKU source documents and extracted private working copies
+data_sources/vku-curricula/raw/
+data_sources/vku-curricula/raw_drive/
+data_sources/vku-curricula/extracted/
+data_sources/vku-curricula/extracted_drive/
+data_sources/vku-curricula/training/local/
+data_sources/vku-curricula/review/*.local.csv
+data_sources/vku-curricula/tmp/
+data_sources/vku-curricula/*.doc
+data_sources/vku-curricula/*.docx
+data_sources/vku-curricula/tools/tessdata/*.traineddata
+*.pdf
+*.docx
+*.db
+*.db-wal
+*.db-shm

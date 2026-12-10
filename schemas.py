@@ -248,6 +248,12 @@ class ChatStreamRequest(BaseModel):
     conversation_id: Optional[str] = Field(default_factory=lambda: "conv-default", description="ID phiên trò chuyện")
     student_id: Optional[str] = Field(None, description="Mã số sinh viên định danh")
     curriculum_cohort_year: Optional[int] = Field(None, ge=2000, le=2099, description="Năm khóa CTĐT VKU")
+    curriculum_program_slug: Optional[str] = Field(
+        None,
+        min_length=2,
+        max_length=32,
+        description="Mã nhóm chương trình VKU trong nguồn (ví dụ CNTT, TTNT); không phải hướng nghề nghiệp quốc tế.",
+    )
     session_id: Optional[str] = Field(None, description="ID phiên hội thoại cố vấn")
     message: str = Field(..., min_length=1, description="Nội dung câu hỏi của người dùng")
     context: Optional[ChatContext] = None

@@ -85,3 +85,14 @@ Lộ trình triển khai Backend HPC được chia thành 6 bước tuần tự,
 - [x] Preserve unknown GPA and disclose missing fields; forward the correct learner ID.
 - [ ] Evaluate OCR/extraction recall against a consented, annotated real-CV dataset; synthetic regression tests are not an accuracy benchmark.
 - Runtime: install Tesseract with vie+eng language data, pypdfium2 and Pillow. Optional OCR_TESSDATA_DIR / TESSERACT_CMD / OCR_LANGUAGES select local resources. No CV text is sent to a cloud OCR service.
+
+## VKU curriculum assistant: source RAG and QLoRA — 2026-12-11
+- [x] Collect VKU catalog/Drive manifests and create the 113-row provenance/content review ledger.
+- [x] Add source-hash-checked RAG indexing for human-approved passages, explicit Ollama embeddings, and program/cohort-filtered chat retrieval.
+- [x] Generate a narrow 1,200-example DOCX course-code/title SFT dataset; split by program/cohort into train/validation/held-out sets.
+- [x] Add a constrained Qwen2.5-7B NF4 QLoRA runner, held-out comparison script, and Git-ignored local training environment.
+- [ ] Finish the active local adapter job on Python 3.12 / CUDA PyTorch 2.8 with Transformers 5.13; it has passed 5/387 optimizer steps. Earlier attempts stopped at step 2 (CUDA launch failure) and before training (unverified third-party kernel).
+- [ ] Record the completed run manifest, validation loss, and hardware/package versions.
+- [ ] Build and human-review an independent fact/citation/abstention evaluation set; compare base Qwen with RAG and QLoRA with RAG.
+- [ ] Review VKU course/program discrepancies and `7480201DT` coverage; approve source records before importing any RAG passages.
+- [ ] Keep the deployed Ollama model unchanged until the held-out comparison is reviewed.

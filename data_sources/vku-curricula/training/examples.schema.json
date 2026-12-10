@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VKU assistant SFT example",
+  "type": "object",
+  "required": ["example_id", "example_type", "review_status", "validated_by", "validated_at", "split_group", "question", "answer"],
+  "properties": {
+    "example_id": {"type": "string", "minLength": 1},
+    "example_type": {"enum": ["grounded_answer", "source_abstention", "clarification", "source_row_extraction"]},
+    "review_status": {"enum": ["approved", "auto_verified"]},
+    "validated_by": {"type": "string", "minLength": 1},
+    "validated_at": {"type": "string", "format": "date"},
+    "reviewed_by": {"type": "string", "minLength": 1},
+    "reviewed_at": {"type": "string", "format": "date"},
+    "validation_method": {"type": "string"},
+    "split_group": {"type": "string", "minLength": 1},
+    "question": {"type": "string", "minLength": 1},
+    "answer": {"type": "string", "minLength": 1},
+    "policy_reference": {"type": "string"},
+    "source_key": {"type": "string"},
+    "source_locator": {"type": "string"},
+    "evidence_text": {"type": "string"},
+    "expected_course_code": {"type": "string"},
+    "expected_course_title": {"type": "string"},
+    "program_slug": {"type": "string"},
+    "cohort_year": {"type": "integer"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"example_type": {"enum": ["grounded_answer", "source_abstention", "source_row_extraction"]}}},
+      "then": {"required": ["source_key", "source_locator", "evidence_text", "program_slug", "cohort_year"]}
+    },
+    {
+      "if": {"properties": {"example_type": {"const": "clarification"}}},
+      "then": {"required": ["policy_reference"]}
+    }
+  ],
+  "additionalProperties": false
+}

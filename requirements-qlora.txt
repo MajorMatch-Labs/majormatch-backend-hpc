@@ -1,0 +1,9 @@
+# Optional training environment; install CUDA-enabled PyTorch separately.
+# TRL 1.20 requires Python >= 3.11 and PyTorch >= 2.6. Use a stable supported Python/PyTorch pair.
+transformers==5.13.0
+trl>=1.20,<2.0
+peft>=0.18
+bitsandbytes>=0.47
+datasets>=4.0
+accelerate>=1.12
+huggingface_hub>=0.30
