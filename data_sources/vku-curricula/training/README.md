@@ -12,7 +12,8 @@ Fine-tuning teaches Qwen how to use retrieved VKU evidence: ask for a missing pr
 - The preparation script checks exact evidence, source hashes, document type, citation, and source-level approval for manually authored examples. Deterministic examples use `auto_verified`; this means the row copy and metadata checks passed, not that a person reviewed the curriculum facts.
 - Clarification examples teach policy and must cite the policy section they implement. They must not invent program/course facts.
 - Keep student IDs, names, CVs, grades, chat logs, and other learner data out of this dataset.
-- Split source-grounded examples by program and cohort so parallel plans and degree tracks from the same cohort cannot leak across splits. Policy examples use a policy scenario group.
+- For course-row SFT, split by normalized course code so the same code across program/cohort documents cannot leak between train, validation, and test. The source-level `split_group` remains `PROGRAM:COHORT` and is still validated. Non-course policy examples fall back to their scenario group.
+- A source document may still contribute different course codes to different splits because the current source/code relationship graph is one connected component. The evaluation prompt supplies each exact cited row, while the held-out course codes themselves never appear in train; this checks evidence extraction on unseen course facts, not whole-document generalization.
 
 ## Workflow
 
@@ -22,7 +23,7 @@ Fine-tuning teaches Qwen how to use retrieved VKU evidence: ask for a missing pr
 
    ```powershell
    python scripts/generate_vku_sft_rows.py --max-examples 1200
-   python scripts/prepare_vku_sft_dataset.py --input data_sources/vku-curricula/training/local/generated_rows.jsonl
+   python scripts/prepare_vku_sft_dataset.py --input data_sources/vku-curricula/training/local/generated_rows.jsonl --split-strategy course-code
    ```
 
    This first run teaches a narrow source-row extraction behavior. It is not a human-reviewed factual evaluation set and must not be presented as proof of improved curriculum accuracy.

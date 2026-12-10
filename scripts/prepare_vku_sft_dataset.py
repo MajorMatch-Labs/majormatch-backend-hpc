@@ -1,4 +1,4 @@
-"""Validate source-grounded VKU examples and split them by program/cohort group."""
+"""Validate source-grounded VKU examples and split repeated course facts together."""
 
 import argparse
 import csv
@@ -180,8 +180,18 @@ def _load_examples(path: Path) -> List[dict]:
     return examples
 
 
-def split_by_group(examples: List[dict], seed: int) -> Dict[str, List[dict]]:
-    groups = sorted({example["split_group"].strip() for example in examples})
+def _independent_group(example: dict, split_strategy: str) -> str:
+    course_code = re.sub(r"\s+", "", str(example.get("expected_course_code", ""))).casefold()
+    if split_strategy == "course-code" and course_code:
+        return f"course-code:{course_code}"
+    return f"scenario:{example['split_group'].strip()}"
+
+
+def split_by_group(examples: List[dict], seed: int, split_strategy: str = "course-code") -> Dict[str, List[dict]]:
+    group_by_example = {
+        example["example_id"]: _independent_group(example, split_strategy) for example in examples
+    }
+    groups = sorted(set(group_by_example.values()))
     if len(groups) < 3:
         raise ValueError("Need at least three independent split_group values to keep train/validation/test separate.")
     ordered = sorted(groups, key=lambda group: hashlib.sha256(f"{seed}:{group}".encode("utf-8")).hexdigest())
@@ -197,18 +207,26 @@ def split_by_group(examples: List[dict], seed: int) -> Dict[str, List[dict]]:
     for group in ordered[test_count + validation_count:]:
         group_split[group] = "train"
     return {
-        split: [example for example in examples if group_split[example["split_group"].strip()] == split]
+        split: [example for example in examples if group_split[group_by_example[example["example_id"]]] == split]
         for split in ("train", "validation", "test")
     }
 
 
-def prepare_dataset(input_path: Path, source_review_path: Path, output_dir: Path, seed: int = 42) -> dict:
+def prepare_dataset(
+    input_path: Path,
+    source_review_path: Path,
+    output_dir: Path,
+    seed: int = 42,
+    split_strategy: str = "course-code",
+) -> dict:
+    if split_strategy not in {"course-code", "program-cohort"}:
+        raise ValueError("split_strategy must be course-code or program-cohort.")
     examples = _load_examples(input_path)
     sources = _read_source_reviews(source_review_path)
     records_cache = {}
     for example in examples:
         _validate_example(example, sources, records_cache)
-    splits = split_by_group(examples, seed)
+    splits = split_by_group(examples, seed, split_strategy)
     if not splits["train"] or not splits["validation"] or not splits["test"]:
         raise ValueError("Dataset split is empty; add independently reviewed source groups.")
 
@@ -224,10 +242,11 @@ def prepare_dataset(input_path: Path, source_review_path: Path, output_dir: Path
         "dataset_sha256": digest,
         "input_file": str(input_path),
         "seed": seed,
-        "split_group_count": len({example["split_group"].strip() for example in examples}),
+        "split_strategy": split_strategy,
+        "split_group_count": len({_independent_group(example, split_strategy) for example in examples}),
         "example_counts": {split: len(rows) for split, rows in splits.items()},
         "independent_group_counts": {
-            split: len({row["split_group"].strip() for row in rows}) for split, rows in splits.items()
+            split: len({_independent_group(row, split_strategy) for row in rows}) for split, rows in splits.items()
         },
         "source_document_counts": {
             split: len({row.get("source_key", "") for row in rows if row.get("source_key")})
@@ -255,8 +274,9 @@ def main() -> None:
     parser.add_argument("--source-review", type=Path, default=DEFAULT_SOURCE_REVIEW)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--split-strategy", choices=("course-code", "program-cohort"), default="course-code")
     args = parser.parse_args()
-    manifest = prepare_dataset(args.input, args.source_review, args.output_dir, args.seed)
+    manifest = prepare_dataset(args.input, args.source_review, args.output_dir, args.seed, args.split_strategy)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 

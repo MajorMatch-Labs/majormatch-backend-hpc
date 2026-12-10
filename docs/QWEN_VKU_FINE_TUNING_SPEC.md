@@ -1,6 +1,6 @@
 # Qwen fine-tuning for VKU-focused advising
 
-Status: the QLoRA pipeline and held-out comparison script are implemented; a narrow, deterministic 1,200-example DOCX course-code/title dataset is prepared. These examples are machine-validated, not human-reviewed. An initial Python 3.14/PyTorch 2.13 run failed with a CUDA launch error; Transformers 5.27 also attempted an unverified third-party kernel and was stopped. The Python 3.12/PyTorch 2.8 retry using Transformers 5.13 reached 127/387 steps but failed with `CUBLAS_STATUS_EXECUTION_FAILED` before its epoch checkpoint, so no adapter was produced. The runner now saves every 25 steps and can resume checkpoints; a new retry uses the standard causal-LM loss path, max length 512, and no unverified remote kernels. Completion and evaluation remain pending. See [VKU_ASSISTANT_RAG_QLORA_SPEC.md](./VKU_ASSISTANT_RAG_QLORA_SPEC.md).
+Status: the QLoRA pipeline and held-out comparison script are implemented; a narrow, deterministic 1,200-example DOCX course-code/title dataset is prepared. These examples are machine-validated, not human-reviewed. An initial Python 3.14/PyTorch 2.13 run failed with a CUDA launch error; Transformers 5.27 also attempted an unverified third-party kernel and was stopped. A Python 3.12/PyTorch 2.8 fused-loss retry failed at step 127 with `CUBLAS_STATUS_EXECUTION_FAILED`. The checkpointed standard causal-LM-loss retry reached step 140 and completed epoch-one validation; however, the old program/cohort split allowed repeated course codes across splits, so that validation is not independent and the run was stopped. The split utility now groups repeated course codes across all cohorts. Different rows from a source document can still occur across splits because the current source/code relationship graph is one connected component; this limitation is disclosed. Corrected-dataset training and held-out comparison remain pending. See [VKU_ASSISTANT_RAG_QLORA_SPEC.md](./VKU_ASSISTANT_RAG_QLORA_SPEC.md).
 
 ## Goal
 
@@ -16,7 +16,7 @@ Fine-tuning is for response behavior and domain terminology. Exact, versioned cu
 - Keep each training example linked to a source identifier and page/row. Store the source text needed to verify the answer.
 - Include answerable questions, questions that require clarification, and questions whose correct answer is “not specified in the source.”
 - Do not generate the training corpus from unreviewed LLM answers. Do not include student names, IDs, CVs, transcripts, or other personal data.
-- Keep a frozen evaluation set split by document/source, so paraphrases from the same curriculum page cannot leak between train and evaluation.
+- Keep a frozen evaluation set with repeated course codes grouped together across cohorts. The current source/code relationship graph connects the collected documents into one component, so a simultaneous whole-document and fact-disjoint split is not possible from this corpus; document overlap must be disclosed, and a separate human-reviewed academic evaluation is still required.
 - Version the VKU corpus by program and cohort and record who reviewed each fact. Version international occupational sources and crosswalks separately.
 
 ## Training approach

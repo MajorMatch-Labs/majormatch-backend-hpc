@@ -115,6 +115,16 @@ def evaluate(data_dir: Path, adapter_path: Path, model_name: str, output_root: P
     rows = _read_rows(test_path)
     if not rows:
         raise ValueError("Held-out test split is empty.")
+    source_keys_by_split = {
+        split: {row.get("source_key") for row in _read_rows(data_dir / f"{split}.jsonl") if row.get("source_key")}
+        for split in ("train", "validation", "test")
+    }
+    source_sets = list(source_keys_by_split.values())
+    source_documents_overlap = any(
+        source_sets[left] & source_sets[right]
+        for left in range(len(source_sets))
+        for right in range(left + 1, len(source_sets))
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -160,7 +170,9 @@ def evaluate(data_dir: Path, adapter_path: Path, model_name: str, output_root: P
         "base_model": model_name,
         "adapter_path": str(adapter_path),
         "dataset_sha256": dataset_manifest.get("dataset_sha256"),
+        "split_strategy": dataset_manifest.get("split_strategy", "legacy-program-cohort"),
         "heldout_split_group_count": dataset_manifest.get("independent_group_counts", {}).get("test"),
+        "source_documents_overlap_splits": source_documents_overlap,
         "heldout_examples_are_human_reviewed": dataset_manifest.get("contains_human_approved_examples", False),
         "warning": "Mechanically validated row extraction results are not a human-reviewed academic accuracy benchmark.",
         "metrics": {
