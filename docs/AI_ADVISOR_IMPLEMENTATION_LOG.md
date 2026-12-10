@@ -48,4 +48,10 @@ Status: implementation is in progress; no training run or runtime verification i
 - No fine-tuning or dataset download was run. The shell could not resolve `www.onetcenter.org`; source imports remain pending.
 - Git publication plan: client subtree → backend HPC subtree → gateway/infra subtree → parent repository. Remotes map to `majormatch-client`, `majormatch-backend-hpc`, `MajorMatch-Cloud-Infra`, and parent `MajorMatch`; personal mirror is outside the requested four repositories.
 - Repository layout: the parent `MajorMatch` repository contains the full system with all three node implementations; each child repository contains the standalone code for its corresponding node.
-- Git commit and publication results: pending; append the commit ID and each remote push outcome after the push completes.
+- Implementation commit: `8ff72f6fd3313fc988f8304fa9d9f784c85b5ad8` (`fix(system): ground AI advising in verified source data`); author and committer are both `NhatPrv <torikun2005@gmail.com>`.
+- Published the same feature branch, `fix/longnhat-w9-cv-evidence-extraction`, to all four organization repositories. The `git subtree push` commands for client, backend, and infra and the parent `git push` each exited successfully and reported a newly created branch:
+  - Client subtree: `c9cd4885e84f973d0acbfad036be0031d9e3b7c9` → `majormatch-client`.
+  - Backend subtree: `54eb55c33c3f2b2083b141484bd621f0eefec68d` → `majormatch-backend-hpc`.
+  - Infra subtree: `4c47aa54120fb7259906782fd93d5c38b054711a` → `MajorMatch-Cloud-Infra`.
+  - Full parent monorepo: `8ff72f6fd3313fc988f8304fa9d9f784c85b5ad8` → `MajorMatch`.
+- A post-push `git ls-remote` read-back could not run because local DNS lookup setup failed (`getaddrinfo() thread failed to start`); publication status above is based on the successful push responses. The personal mirror was not pushed.
