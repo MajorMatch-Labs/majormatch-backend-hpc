@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import importlib.metadata
-import hashlib
 import json
 import os
 import math
@@ -96,6 +95,8 @@ def train(
     max_length: int,
     epochs: float,
     min_free_vram_gib: float,
+    save_steps: int,
+    resume_from_checkpoint: Path | None,
 ) -> Path:
     train_path = data_dir / "train.jsonl"
     validation_path = data_dir / "validation.jsonl"
@@ -165,11 +166,10 @@ def train(
         optim="paged_adamw_8bit",
         logging_steps=5,
         eval_strategy="epoch",
-        save_strategy="epoch",
+        save_strategy="steps",
+        save_steps=save_steps,
         save_total_limit=2,
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
-        greater_is_better=False,
+        load_best_model_at_end=False,
         max_length=max_length,
         completion_only_loss=True,
         eos_token=tokenizer.eos_token,
@@ -186,14 +186,25 @@ def train(
         task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
-    trainer = SFTTrainer(
+    class StandardForwardSFTTrainer(SFTTrainer):
+        """Use the model's ordinary causal-LM loss instead of TRL's fused-head patch."""
+
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+            inputs["use_cache"] = False
+            outputs = model(**inputs)
+            loss = outputs.loss
+            return (loss, outputs) if return_outputs else loss
+
+    trainer = StandardForwardSFTTrainer(
         model=model,
         args=args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         peft_config=peft_config,
     )
-    trainer.train()
+    trainer.train(
+        resume_from_checkpoint=str(resume_from_checkpoint) if resume_from_checkpoint else None
+    )
     evaluation = trainer.evaluate()
     trainer.save_model(str(output_dir / "adapter"))
     tokenizer.save_pretrained(output_dir / "adapter")
@@ -224,6 +235,8 @@ def train(
             "lora_rank": 8,
             "gradient_accumulation_steps": 8,
             "learning_rate": 1e-4,
+            "checkpoint_save_steps": save_steps,
+            "forward_loss": "standard_causal_lm",
         },
         "packages": {
             name: _package_version(name)
@@ -231,6 +244,7 @@ def train(
         },
         "gpu": torch.cuda.get_device_name(0),
         "validation_metrics": evaluation,
+        "resumed_from_checkpoint": str(resume_from_checkpoint) if resume_from_checkpoint else None,
         "serving_model_switched": False,
     }
     (output_dir / "run_manifest.json").write_text(
@@ -249,11 +263,17 @@ def main() -> None:
     parser.add_argument("--max-length", type=int, default=1024)
     parser.add_argument("--epochs", type=float, default=3.0)
     parser.add_argument("--min-free-vram-gib", type=float, default=5.5)
+    parser.add_argument("--save-steps", type=int, default=25)
+    parser.add_argument("--resume-from-checkpoint", type=Path)
     args = parser.parse_args()
     if args.max_length < 128 or args.max_length > 2048:
         parser.error("--max-length must be between 128 and 2048 for this 8 GB VRAM profile.")
     if args.epochs <= 0:
         parser.error("--epochs must be positive.")
+    if args.save_steps <= 0:
+        parser.error("--save-steps must be positive.")
+    if args.resume_from_checkpoint and not args.resume_from_checkpoint.is_dir():
+        parser.error("--resume-from-checkpoint must point to a saved checkpoint directory.")
     output_dir = train(
         args.data_dir,
         args.output_root,
@@ -262,6 +282,8 @@ def main() -> None:
         args.max_length,
         args.epochs,
         args.min_free_vram_gib,
+        args.save_steps,
+        args.resume_from_checkpoint,
     )
     print(f"QLoRA adapter and run manifest saved at {output_dir}.")
 

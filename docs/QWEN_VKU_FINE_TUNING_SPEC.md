@@ -1,6 +1,6 @@
 # Qwen fine-tuning for VKU-focused advising
 
-Status: the QLoRA pipeline and held-out comparison script are implemented; a narrow, deterministic 1,200-example DOCX course-code/title dataset is prepared. These examples are machine-validated, not human-reviewed. An initial Python 3.14/PyTorch 2.13 run failed with a CUDA launch error; Transformers 5.27 also attempted an unverified third-party kernel and was stopped. The current retry uses Python 3.12/PyTorch 2.8 and pinned Transformers 5.13 without remote-code trust; it has passed 5/387 optimizer steps with interim loss 0.6303. No final adapter or evaluation is available yet. See [VKU_ASSISTANT_RAG_QLORA_SPEC.md](./VKU_ASSISTANT_RAG_QLORA_SPEC.md).
+Status: the QLoRA pipeline and held-out comparison script are implemented; a narrow, deterministic 1,200-example DOCX course-code/title dataset is prepared. These examples are machine-validated, not human-reviewed. An initial Python 3.14/PyTorch 2.13 run failed with a CUDA launch error; Transformers 5.27 also attempted an unverified third-party kernel and was stopped. The Python 3.12/PyTorch 2.8 retry using Transformers 5.13 reached 127/387 steps but failed with `CUBLAS_STATUS_EXECUTION_FAILED` before its epoch checkpoint, so no adapter was produced. The runner now saves every 25 steps and can resume checkpoints; a new retry uses the standard causal-LM loss path, max length 512, and no unverified remote kernels. Completion and evaluation remain pending. See [VKU_ASSISTANT_RAG_QLORA_SPEC.md](./VKU_ASSISTANT_RAG_QLORA_SPEC.md).
 
 ## Goal
 
