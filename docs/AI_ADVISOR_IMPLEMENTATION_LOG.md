@@ -67,3 +67,10 @@ Status: implementation is in progress; no training run or runtime verification i
 - One Drive QTKD 2021 `.doc` was not converted because Word COM returned access denied. The official QTKD 2021 cohort PDF is collected and extracted separately; equality between the two sources is not assumed.
 - Source review found catalog/curriculum code discrepancies (including CNTT and AI) and no separate detailed course plan for `7480201DT` in the public Drive snapshot. Preserve source identifiers and tracks; resolve these gaps before canonical mapping or training. See `data_sources/vku-curricula/PROGRAM_CODE_REVIEW.md`.
 - No course records have been imported into Chroma, no synthetic or source-grounded Q&A set has been generated, and no fine-tuning has been run. Extraction metadata and coverage counts do not constitute human validation.
+
+## Step 9 — Select learner context for each chat question (2026-12-11)
+
+- Requirement: use only the current learner's relevant saved information so Qwen can identify the topic they are asking about and personalize recommendations without exposing unrelated profile fields in every turn.
+- Updated `VKU_ASSISTANT_RAG_QLORA_SPEC.md`: transcript, skill, roadmap, and interest questions each receive their corresponding bounded fields; explicit personalized recommendations can combine available evidence from those areas; generic and official curriculum lookups receive no unrelated learner profile data.
+- Updated `rag_service.py` context selection for transcript/GPA, skill, roadmap, RIASEC, and personalized-advice intents. GPA remains unavailable unless a verified source is added; course grades are never aggregated into GPA. The prompt no longer claims that prior chat turns are present when only the current question and selected profile context are sent.
+- Validation: `git diff --check` passed. Unit tests, live Qwen response quality, and browser verification were not run in this change.
