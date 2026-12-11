@@ -63,6 +63,14 @@ Purpose: gather source-linked, cohort-specific VKU curriculum material for futur
 - A same-prompt comparison ran base Qwen + retrieved evidence and QLoRA Qwen + the same evidence on all 125 held-out examples. Mechanical exact code/title match was 92.8% vs 96.8%; citation match was 1.6% vs 100%; evidence-unsupported course-code mentions were 1.6% vs 0%. The report is `artifacts/vku-qlora-evaluation/20261211T003030Z.json` locally. These scores are not human-reviewed academic accuracy results, and the source-document overlap remains a limitation.
 - Human review is still required for an independent fact/citation/abstention benchmark and for all 113 provenance/content review rows before RAG indexing. The `7480201DT` curriculum gap and official code/track discrepancies remain unresolved. The Ollama serving model was not changed.
 
+## Step 9 — Audit source file integrity and revisit program coverage
+
+- Added `scripts/audit_vku_source_integrity.py` to compare every local source and extraction file with the SHA-256 values in `review/SOURCE_REVIEW.csv`; it does not alter reviewer statuses. Audit result: all 113 raw files exist and match their hashes; all 112 available extracted outputs match; there are no missing raw files or checksum mismatches. One legacy Drive `.doc` has no extracted output because Word conversion was unavailable.
+- The ledger contains 49 source URLs on `daotao.vku.udn.vn` and 64 files from the shared Google Drive folder linked by VKU's [official curriculum catalog](https://daotao.vku.udn.vn/ctdt). The official catalog currently lists 11 program codes, including `7480201DT`.
+- Five catalog PDFs remain `review_required` because eight pages yielded no text: ATTT 2024 page 2; ATTT 2025 page 2; CNKTMT 2018 pages 2, 4, and 52; CNKTMT 2019 page 4; CNTT 2017 pages 2 and 4. They had no extraction errors and were previously visually checked as blank or bleed-through; they remain flagged for source review.
+- VKU's [official information page for CNTT special](https://vku.udn.vn/dao-tao/information-technology-special/) gives high-level facts (126 credits, four years/eight semesters), but the page header says `7480108DT` while the body says `7480201DT`. The [official curriculum catalog](https://daotao.vku.udn.vn/ctdt) lists `7480201DT`, but this code discrepancy and the missing course-by-course plan remain unresolved. Do not substitute the regular CNTT plan.
+- All 113 provenance and content review statuses remain `pending`; the audit verifies file integrity and source hosts, not academic correctness. The RAG importer therefore continues to reject this unreviewed corpus.
+
 ## Collection artifacts
 
 - `SOURCE_MANIFEST.csv` / `.json` — VKU catalog-linked PDF inventory and hashes.
@@ -75,6 +83,7 @@ Purpose: gather source-linked, cohort-specific VKU curriculum material for futur
 - `scripts/extract_vku_pages.py` — extracts/OCRs catalog-linked PDFs.
 - `scripts/collect_vku_drive_sources.py` — inventories and downloads the linked Drive tree.
 - `scripts/extract_vku_drive_documents.py` — extracts paragraphs, table rows, and PDF pages from Drive materials.
+- `scripts/audit_vku_source_integrity.py` — checks source/extraction presence and SHA-256 values without changing human review statuses.
 
 ## Reproduction
 
@@ -85,6 +94,7 @@ python scripts/collect_vku_sources.py
 python scripts/collect_vku_drive_sources.py
 python scripts/extract_vku_pages.py
 python scripts/extract_vku_drive_documents.py
+python scripts/audit_vku_source_integrity.py
 ```
 
 The two collection commands contact official VKU/Google Drive sources. Extracted text, original documents, and OCR models remain local and Git-ignored; commit the manifests and process logs only.

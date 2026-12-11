@@ -88,6 +88,7 @@ Lộ trình triển khai Backend HPC được chia thành 6 bước tuần tự,
 
 ## VKU curriculum assistant: source RAG and QLoRA — 2026-12-11
 - [x] Collect VKU catalog/Drive manifests and create the 113-row provenance/content review ledger.
+- [x] Audit local source and extraction file presence/hashes for all 113 ledger rows; 113/113 raw files and all 112 available extraction outputs match. One legacy `.doc` remains unextracted; five PDFs retain eight no-text pages flagged for review.
 - [x] Add source-hash-checked RAG indexing for human-approved passages, explicit Ollama embeddings, and program/cohort-filtered chat retrieval.
 - [x] Generate a narrow 1,200-example DOCX course-code/title SFT dataset; group repeated course codes across cohorts into disjoint train/validation/held-out sets.
 - [x] Add a constrained Qwen2.5-7B NF4 QLoRA runner, held-out comparison script, and Git-ignored local training environment.
