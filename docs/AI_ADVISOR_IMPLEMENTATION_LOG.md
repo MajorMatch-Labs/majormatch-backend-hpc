@@ -74,3 +74,14 @@ Status: implementation is in progress; no training run or runtime verification i
 - Updated `VKU_ASSISTANT_RAG_QLORA_SPEC.md`: transcript, skill, roadmap, and interest questions each receive their corresponding bounded fields; explicit personalized recommendations can combine available evidence from those areas; generic and official curriculum lookups receive no unrelated learner profile data.
 - Updated `rag_service.py` context selection for transcript/GPA, skill, roadmap, RIASEC, and personalized-advice intents. GPA remains unavailable unless a verified source is added; course grades are never aggregated into GPA. The prompt no longer claims that prior chat turns are present when only the current question and selected profile context are sent.
 - Validation: `git diff --check` passed. Unit tests, live Qwen response quality, and browser verification were not run in this change.
+
+## Step 10 — Remove gateway mock fallbacks (2026-12-12)
+
+- Confirmed `cloud_gateway.py` still generated and saved a canned chat response when HPC was unreachable, and generated a three-phase roadmap from hard-coded course templates when roadmap generation failed. These gateway fallbacks contradicted the fail-closed behavior already specified in `rag_service.py`.
+- Changed chat streaming to proxy Qwen SSE only. Upstream connection, timeout, and HTTP errors now return an explicit SSE error; the gateway no longer reads the learner profile to invent an answer or appends fallback chat rows.
+- Changed roadmap generation to proxy the HPC response only. Upstream errors are returned as HTTP errors, and persistence uses returned values without default course, major, or readiness values. Removed the unused synthetic roadmap template generator.
+- Fixed client clarification state: the original VKU question is resent only when the next message identifies one VKU program. A new unrelated question no longer inherits a stale pending clarification; a program-selection retry keeps the original question.
+- Replaced sample prompts that asserted `CS402` was Machine Learning or supplied a hard-coded GPA of `2.89` with neutral prompts.
+- Refined curriculum intent detection so a bare mention of VKU does not block general certification/project questions behind curriculum retrieval. Official program/course terms and course codes still require cohort/program scoping and reviewed RAG evidence.
+- Existing chat history and roadmaps created before this change were not modified; their provenance cannot be determined from the stored rows. No new fallback records are written after this change.
+- Validation: Python AST parsing and `git diff --check` passed. Unit tests, live Qwen response quality, and browser verification were not run.

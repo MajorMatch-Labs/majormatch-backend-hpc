@@ -58,6 +58,9 @@ QLoRA trains the response behavior and VKU terminology. RAG remains responsible 
 - Exact curriculum claims include a valid source title and locator from the retrieved set.
 - Wrong/missing cohort or ambiguous VKU program leads to a clarification, not cross-cohort substitution.
 - Empty corpus and missing embedding/model services are distinguishable; neither path creates mock success.
+- Gateway chat and roadmap endpoints are proxy-only: if HPC/Qwen is unavailable or rejects a request, return an explicit error and never generate or persist a synthetic answer, course, readiness score, or roadmap.
+- A pending VKU-program clarification is attached only when the learner replies with a recognized VKU program. An unrelated follow-up starts as its own question and cannot inherit the stale clarification.
+- The word “VKU” alone does not make a request an official curriculum lookup. Require course/program semantics (or an explicit course code) so general certification and project advice can be answered as general guidance without being presented as VKU facts.
 - SFT preparation refuses unapproved manual labels, evidence not present at the cited locator, duplicate IDs, and possible learner PII. The narrow `auto_verified` path only accepts checksum-matched course rows from VKU Drive DOCX files and retains exact row text in each answer.
 - Train/validation/test course-code groups are disjoint; source documents overlap because the source/code graph is connected. Model, dataset, configuration, and metrics are versioned. The auto-generated extraction dataset is not a human-reviewed accuracy benchmark.
 - Existing recommendation and roadmap data paths remain separated from this chatbot corpus.

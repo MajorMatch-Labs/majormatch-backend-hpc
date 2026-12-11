@@ -98,9 +98,10 @@ def _detect_program_slug(message: str, requested_slug: Optional[str]) -> Optiona
 def _needs_curriculum_retrieval(message: str) -> bool:
     normalized = message.casefold()
     curriculum_terms = (
-        "vku", "chương trình", "ctđt", "đề cương", "học phần", "môn học",
+        "chương trình", "ctđt", "đề cương", "học phần", "môn học",
         "mã ngành", "mã học phần", "ngành đào tạo", "điều kiện tốt nghiệp", "chương trình học",
         "tín chỉ", "tiên quyết", "học kỳ", "khóa tuyển sinh", "lộ trình học", "chuẩn đầu ra",
+        "curriculum", "course syllabus", "course code", "degree plan", "graduation requirements",
     )
     return any(term in normalized for term in curriculum_terms) or bool(
         re.search(r"(?<![\w])[A-Z]{2,5}\d{2,4}(?![\w])", message, flags=re.IGNORECASE)
