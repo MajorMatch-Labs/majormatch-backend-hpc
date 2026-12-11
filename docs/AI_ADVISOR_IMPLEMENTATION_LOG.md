@@ -85,3 +85,10 @@ Status: implementation is in progress; no training run or runtime verification i
 - Refined curriculum intent detection so a bare mention of VKU does not block general certification/project questions behind curriculum retrieval. Official program/course terms and course codes still require cohort/program scoping and reviewed RAG evidence.
 - Existing chat history and roadmaps created before this change were not modified; their provenance cannot be determined from the stored rows. No new fallback records are written after this change.
 - Validation: Python AST parsing and `git diff --check` passed. Unit tests, live Qwen response quality, and browser verification were not run.
+
+## Step 11 — Align chat stream idle timeouts (2026-12-12)
+
+- The chat UI reported `STREAM_TIMEOUT` after 45 seconds with no SSE bytes, while the HPC-to-Ollama read timeout was 90 seconds and the gateway read timeout was 120 seconds. This let the browser abort before the model's cold load or prompt prefill completed.
+- Increased the frontend stream idle timeout to 240 seconds, HPC-to-Ollama timeout to 180 seconds, and gateway-to-HPC timeout to 210 seconds. The backend timeouts are inactivity/read limits, not a cap on the full answer duration; their order leaves room for an upstream timeout error to reach the client.
+- Kept the existing Qwen model label and model selection unchanged.
+- Validation: Python AST parsing and `git diff --check` passed. Live Qwen generation and browser verification were not run; the local services need restart to load backend changes.

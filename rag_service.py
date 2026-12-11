@@ -787,7 +787,9 @@ NGUỒN ĐÃ TRUY XUẤT:
         reply_parts: List[str] = []
         try:
             async with GPU_SEMAPHORE:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
+                # Allow cold model load and prompt prefill to finish before the
+                # first token; this is an inactivity timeout, not a total limit.
+                async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=5.0)) as client:
                     async with client.stream("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload) as stream:
                         stream.raise_for_status()
                         async for line in stream.aiter_lines():

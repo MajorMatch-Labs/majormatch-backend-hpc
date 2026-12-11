@@ -921,7 +921,9 @@ async def chat_stream_proxy(request: Request):
 
     async def stream_generator():
         try:
-            timeout_cfg = httpx.Timeout(120.0, connect=3.0)
+            # Keep the gateway read timeout above the HPC model timeout so an
+            # upstream SSE error can be forwarded instead of masked by timeout.
+            timeout_cfg = httpx.Timeout(210.0, connect=3.0)
             async with httpx.AsyncClient(timeout=timeout_cfg) as client:
                 async with client.stream(
                     "POST",
