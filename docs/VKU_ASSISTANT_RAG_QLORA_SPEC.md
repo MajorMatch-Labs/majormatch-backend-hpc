@@ -1,6 +1,6 @@
 # VKU assistant: source retrieval and QLoRA specification
 
-Status: RAG/QLoRA workflow and a deterministic 1,200-example course-row SFT set are prepared; all 113 source review rows remain pending, no human-approved SFT examples or adapter exist, and the isolated CUDA training environment is being installed.
+Status: deterministic course-row SFT, corrected QLoRA training, and a mechanical 125-example held-out comparison are complete. All 113 source review rows remain pending, there are no human-reviewed SFT examples or benchmark, and the adapter has not been exported or deployed. Keep the serving model unchanged.
 
 ## Goal
 
@@ -43,9 +43,9 @@ Roadmap course rows remain in `vku_official_curricula_v1`; chat passages use the
 ## SFT/QLoRA workflow
 
 1. Human-authored examples include a question, answer, type, source locator/evidence for factual answers, reviewer, and review date. The raw examples are local and Git-ignored.
-2. `scripts/prepare_vku_sft_dataset.py` validates evidence against the cited passage, checks source hashes and likely learner PII, and splits by program/cohort group so parallel plans for that cohort remain together.
+2. `scripts/prepare_vku_sft_dataset.py` validates evidence against the cited passage, checks source hashes and likely learner PII, and groups repeated course codes across cohorts. Whole-source-document disjointness is not possible with the currently connected source/code graph; reports disclose document overlap.
 3. `scripts/train_vku_qlora.py` fine-tunes `Qwen/Qwen2.5-7B-Instruct` with 4-bit NF4 QLoRA, sequence length up to 2048, a single-example microbatch, gradient accumulation, and checkpointing. It stores the adapter, resolved model revision, dataset hash, package versions, GPU, and validation loss in the ignored artifacts directory.
-4. Evaluate the held-out set and compare base Qwen, base Qwen + RAG, and QLoRA Qwen + RAG on fact accuracy, citation accuracy, source abstention, and answer relevance. Do not train on the held-out set.
+4. Mechanical comparison is complete for base Qwen + retrieved evidence and QLoRA Qwen + the same evidence on 125 auto-verified rows: exact code/title match 92.8% vs 96.8%, citation match 1.6% vs 100%, and evidence-unsupported course-code mentions 1.6% vs 0%. It does not include human-rated relevance, no-answer abstention, or wrong-cohort tests. Build and review an independent set before making accuracy claims.
 5. Export/convert the adapter for Ollama only after evaluation, and retain the current model for rollback.
 
 QLoRA trains the response behavior and VKU terminology. RAG remains responsible for current program/course facts. The current 8 GB GPU is a constrained target; the runner checks free VRAM before loading the model.
@@ -57,7 +57,7 @@ QLoRA trains the response behavior and VKU terminology. RAG remains responsible 
 - Wrong/missing cohort or ambiguous VKU program leads to a clarification, not cross-cohort substitution.
 - Empty corpus and missing embedding/model services are distinguishable; neither path creates mock success.
 - SFT preparation refuses unapproved manual labels, evidence not present at the cited locator, duplicate IDs, and possible learner PII. The narrow `auto_verified` path only accepts checksum-matched course rows from VKU Drive DOCX files and retains exact row text in each answer.
-- Train/validation/test program/cohort groups are disjoint; model, dataset, configuration, and metrics are versioned. The auto-generated extraction dataset is not a human-reviewed accuracy benchmark.
+- Train/validation/test course-code groups are disjoint; source documents overlap because the source/code graph is connected. Model, dataset, configuration, and metrics are versioned. The auto-generated extraction dataset is not a human-reviewed accuracy benchmark.
 - Existing recommendation and roadmap data paths remain separated from this chatbot corpus.
 
 ## Implementation log
