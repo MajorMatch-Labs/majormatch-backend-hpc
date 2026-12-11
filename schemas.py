@@ -235,10 +235,9 @@ class UpdateProgressRequest(BaseModel):
 # =============================================================================
 
 class ChatContext(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="ignore")
 
     target_major: Optional[str] = None
-    current_gpa: Optional[float] = None
     missing_skills: Optional[List[str]] = None
 
 
@@ -254,11 +253,15 @@ class ChatStreamRequest(BaseModel):
         max_length=32,
         description="Mã nhóm chương trình VKU trong nguồn (ví dụ CNTT, TTNT); không phải hướng nghề nghiệp quốc tế.",
     )
+    clarification_question: Optional[str] = Field(
+        None,
+        max_length=1200,
+        description="Chỉ câu hỏi CTĐT gần nhất đang chờ người học chọn chương trình; không gửi toàn bộ lịch sử chat.",
+    )
     session_id: Optional[str] = Field(None, description="ID phiên hội thoại cố vấn")
     message: str = Field(..., min_length=1, description="Nội dung câu hỏi của người dùng")
     context: Optional[ChatContext] = None
     major_focus: Optional[str] = None
-    gpa: Optional[float] = None
     mastered_skills: Optional[List[str]] = None
     missing_skills: Optional[List[str]] = None
     student_profile_context: Optional[str] = None
