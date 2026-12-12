@@ -65,6 +65,8 @@ def main() -> None:
                     events and events[-1].get("done") and not any(event.get("error") for event in events)
                     and all(value in normalized for value in ("tin học đại cương", "3 tín chỉ", "body.table.4.row.4"))
                     and answer.count("[Nguồn:") == 1
+                    and answer.rstrip().endswith("body.table.4.row.4]")
+                    and len(answer.split("\n\n[Nguồn:", 1)[0].splitlines()) == 1
                     and all(event.get("progress", {}).get("phase") != "choosing" for event in events)
                 ):
                     failures.append((model, run))

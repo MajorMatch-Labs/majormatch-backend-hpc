@@ -25,3 +25,14 @@ Quy trình xuất dùng toàn bộ trọng số nền đúng revision và adapte
 | Qwen fine-tune GGUF | 8,125 s | 11,187 s | 0,172–0,188 s | 3,265–3,375 s |
 
 Cả 6 lượt bỏ bước phân loại bằng Qwen và trả lời đúng Tin học đại cương, 3 tín chỉ. Nguồn là CTĐT Quản trị kinh doanh khóa 2021, vị trí `body.table.4.row.4`. Fine-tune sinh thêm nội dung bảng nên mất thêm thời gian để hoàn tất ở lượt đã nạp. Giao diện gom dòng nguồn trùng. Kết quả chỉ mô tả câu hỏi thử trên một máy. Bộ kiểm thử backend vượt qua 43 bài.
+
+## Đo lại sau khi rút gọn câu trả lời
+
+Hai model Ollama dùng cùng cách đưa nguồn vào prompt. Với tra cứu theo mã, prompt giới hạn nội dung ở các trường được hỏi và Ollama dừng khi model bắt đầu chép bảng hoặc ghi nguồn. Backend thêm một trích dẫn xác minh ở cuối.
+
+| Model | Token đầu nguội | Xong nguội | Token đầu đã nạp | Xong đã nạp |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen gốc | 8,938 s | 9,453 s | 0,219–0,844 s | 0,719–1,344 s |
+| Qwen fine-tune GGUF | 8,157 s | 9,329 s | 0,188–0,828 s | 1,016–1,593 s |
+
+Cả 6 lượt DE1001 trả đúng tên và tín chỉ trong một câu, với đúng một nguồn ở cuối. Fine-tune hoàn tất lượt đã nạp trong 1,016–1,593 giây, so với 3,265–3,375 giây ở phép đo trước. Bộ test backend vẫn qua 43 bài. Kết quả SSE thô lưu local tại `artifacts/vku-review/qwen-gguf-concise-comparison.json`.

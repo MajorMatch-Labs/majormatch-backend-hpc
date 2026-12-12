@@ -797,7 +797,7 @@ Nguồn CTĐT đã truy xuất:
             "source_text": str(row.get("source_text") or "")[:1200],
         } for row in curriculum_rows]
         retrieved_context = json.dumps(sources, ensure_ascii=False)
-        if sources and request.model_id == "qwen-vku-qlora":
+        if sources and request.model_id == "qwen-vku-qlora" and not VKU_OLLAMA_MODEL:
             # Match the evidence placement used in the adapter's training prompts.
             evidence = "\n\n".join(
                 f"Tài liệu và vị trí: {source['title']}\nTrích đoạn nguồn:\n{source['source_text']}"
@@ -971,7 +971,11 @@ NGUỒN ĐÃ TRUY XUẤT:
                         )
                         if exact_lookup:
                             verified_sources = list(dict.fromkeys(_source_label(row) for row in rows))
-                            instruction += " Backend sẽ gắn nguồn cuối câu trả lời. Chỉ viết nội dung, bỏ dòng nguồn và URL."
+                            instruction += (
+                                " Chỉ trả lời các trường được hỏi. Với tên học phần và số tín chỉ, dùng một câu."
+                                " Không chép lại bảng, trích đoạn, hoặc liệt kê các trường khác."
+                                " Backend sẽ gắn nguồn cuối câu trả lời. Bỏ dòng nguồn và URL."
+                            )
                         else:
                             instruction += " Ghi [Nguồn: tên tài liệu, trang/mục] và chỉ dùng URL trong đoạn nguồn."
                     else:
@@ -1003,6 +1007,11 @@ NGUỒN ĐÃ TRUY XUẤT:
                     payload["model"] = vku_model
                 if exact_lookup:
                     payload["options"].update(temperature=0, num_predict=256)
+                    if not command:
+                        payload["options"]["stop"] = [
+                            "Dòng nguồn:", "[Nguồn:", "\nNguồn:", "\nSố TT:", "\nMã HP:",
+                            "\nLT:", "\nTH/BT:", "\nTrích đoạn nguồn:",
+                        ]
                 if command and worker is None:
                     yield _chat_progress("loading", "Đang nạp lại Qwen fine-tune sau khi tra tài liệu…")
                     await release_ollama_models()
