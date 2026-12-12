@@ -132,6 +132,20 @@ class ChatCurriculumFollowupTests(unittest.TestCase):
         self.assertTrue(_is_personal_profile_question("Điểm môn học của tôi thế nào?"))
         self.assertFalse(_is_personal_profile_question("Điều kiện tiên quyết trong lộ trình của tôi là gì?"))
 
+    def test_explicit_course_scope_bypasses_tool_choice_and_uses_reviewed_citation(self):
+        request = ChatStreamRequest(message="DE1001 ngành Quản trị kinh doanh khóa 2021 có mấy tín chỉ?")
+        source = {"source_title": "VKU plan.doc", "source_locator": "body.table.4.row.4"}
+        with patch("rag_service.choose_with_ollama", new=AsyncMock()) as choose, \
+             patch("rag_service.chroma_service.query_curriculum", return_value=[source]) as query, \
+             patch("rag_service.httpx.AsyncClient", _FakeOllamaClient):
+            events = asyncio.run(collect_events(OllamaAIService.stream_chat_tokens(request)))
+
+        choose.assert_not_awaited()
+        self.assertEqual(query.call_args.args[1], 2021)
+        self.assertEqual(query.call_args.kwargs["program_slug"], "QTKD")
+        self.assertTrue(query.call_args.kwargs["exact_only"])
+        self.assertIn("VKU plan.doc, body.table.4.row.4", "".join(events))
+
     def test_first_curriculum_question_asks_for_program_once(self):
         request = ChatStreamRequest(
             curriculum_cohort_year=2023,

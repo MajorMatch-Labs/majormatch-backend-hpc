@@ -14,6 +14,7 @@ from schemas import ChatModelStatus
 
 
 WORKER = Path(__file__).resolve().parent / "scripts" / "run_vku_chat.py"
+VKU_OLLAMA_MODEL = os.getenv("MAJORMATCH_VKU_OLLAMA_MODEL", "").strip()
 ToolDecision = Literal["A", "B", "C"]
 
 
@@ -44,10 +45,10 @@ def validate_tool_choice(value: Any) -> ToolDecision:
     return cast(ToolDecision, value)
 
 
-async def choose_with_ollama(messages: list[dict[str, str]]) -> ToolDecision:
+async def choose_with_ollama(messages: list[dict[str, str]], model: str = OLLAMA_MODEL) -> ToolDecision:
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0)) as client:
         response = await client.post(f"{OLLAMA_BASE_URL}/api/chat", json={
-            "model": OLLAMA_MODEL,
+            "model": model,
             "messages": messages,
             "stream": False,
             "format": {
@@ -87,17 +88,23 @@ def qlora_command() -> list[str] | None:
 
 
 async def model_catalog() -> list[ChatModelStatus]:
-    base_available = False
+    tags = set()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             response = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
             response.raise_for_status()
-            tag = OLLAMA_MODEL if ":" in OLLAMA_MODEL.rsplit("/", 1)[-1] else f"{OLLAMA_MODEL}:latest"
-            base_available = any(row.get("name") == tag for row in response.json().get("models", []))
+            tags = {row.get("name") for row in response.json().get("models", [])}
     except (httpx.HTTPError, ValueError):
-        base_available = False
-    models = [ChatModelStatus(id="qwen-base", available=base_available)]
-    if qlora_command():
+        pass
+
+    def available(model: str) -> bool:
+        tag = model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
+        return tag in tags
+
+    models = [ChatModelStatus(id="qwen-base", available=available(OLLAMA_MODEL))]
+    if VKU_OLLAMA_MODEL:
+        models.append(ChatModelStatus(id="qwen-vku-qlora", available=available(VKU_OLLAMA_MODEL)))
+    elif qlora_command():
         models.append(ChatModelStatus(id="qwen-vku-qlora", available=True))
     return models
 
