@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 load_dotenv()
 import time
 import subprocess
+import httpx
+from cloud_metrics import metric, request_id
 from typing import List, Dict, Any, Optional
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, status
@@ -44,7 +46,7 @@ from schemas import (
 import secrets
 from chat_models import model_catalog
 from parser import DocumentExtractionError, parse_transcript_document
-from rag_service import OllamaAIService, chroma_service, OLLAMA_BASE_URL, OLLAMA_MODEL
+from rag_service import OllamaAIService, chroma_service, OLLAMA_BASE_URL
 from recommendation_service import generate_ai_assessment
 from database import (
     get_roadmap,
@@ -95,6 +97,18 @@ COMPUTE_ROUTES = {
     ("POST", "/api/v1/chat/stream"),
     ("GET", "/api/v1/chat/models"),
 }
+
+
+@app.middleware("http")
+async def observe_compute(request: Request, call_next):
+    identity = request_id(request.headers.get("x-request-id"))
+    started = time.monotonic()
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = identity
+    operation = getattr(request.scope.get("route"), "name", "Unmatched")
+    metric("HPC", operation, identity, RequestDurationMs=(time.monotonic() - started) * 1000,
+           Requests=1, ServerErrors=int(response.status_code >= 500))
+    return response
 
 
 @app.middleware("http")
@@ -503,18 +517,28 @@ async def get_curriculum(major_id: str, curriculum_cohort_year: int):
 )
 async def health_check():
     # Kiểm tra VRAM GPU qua lệnh nvidia-smi nếu khả dụng
-    vram_used = 5214
-    vram_total = 8188
+    vram_used = vram_total = 0
     try:
-        smi_out = subprocess.check_output(
+        smi_out = (await run_in_threadpool(
+            subprocess.check_output,
             ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,nounits,noheader"],
-            encoding="utf-8"
-        ).strip()
+            encoding="utf-8", timeout=1,
+        )).strip()
         parts = smi_out.split(",")
         if len(parts) == 2:
             vram_used = int(parts[0].strip())
             vram_total = int(parts[1].strip())
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    ollama_status, active_model = "offline", ""
+    try:
+        async with httpx.AsyncClient(timeout=0.6) as client:
+            response = await client.get(f"{OLLAMA_BASE_URL}/api/ps")
+            response.raise_for_status()
+            models = response.json().get("models", [])
+            ollama_status = "online"
+            active_model = models[0].get("name", "") if models else ""
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         pass
 
     return HealthCheckResponse(
@@ -526,11 +550,11 @@ async def health_check():
         ),
         private_compute_node=PrivateComputeNodeStatus(
             device="Private HPC Compute Node",
-            gpu_status="NVIDIA CUDA GPU",
+            gpu_status="NVIDIA CUDA GPU" if vram_total else "unavailable",
             vram_used_mb=vram_used,
             vram_total_mb=vram_total,
-            ollama_status="online",
-            active_model=OLLAMA_MODEL
+            ollama_status=ollama_status,
+            active_model=active_model
         )
     )
 

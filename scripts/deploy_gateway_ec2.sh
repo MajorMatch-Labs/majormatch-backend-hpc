@@ -79,10 +79,21 @@ wait_for_health() {
 }
 
 install -m 0644 "$stage_dir/cloud_gateway.py" "$gateway_file"
+for module in cloud_jobs.py cloud_metrics.py; do
+  if [[ -f "$gateway_dir/$module" ]]; then
+    cp -p "$gateway_dir/$module" "$code_backup_dir/$module.$backup_id"
+  fi
+  install -m 0644 "$stage_dir/$module" "$gateway_dir/$module"
+done
 
 if ! sudo -n systemctl restart majormatch-gateway.service || ! wait_for_health; then
   echo "Gateway failed its health check; restoring previous code" >&2
   cp -p "$code_backup" "$gateway_file"
+  for module in cloud_jobs.py cloud_metrics.py; do
+    if [[ -f "$code_backup_dir/$module.$backup_id" ]]; then
+      cp -p "$code_backup_dir/$module.$backup_id" "$gateway_dir/$module"
+    fi
+  done
   sudo -n systemctl restart majormatch-gateway.service
   wait_for_health || echo "Previous gateway also failed its health check" >&2
   exit 1

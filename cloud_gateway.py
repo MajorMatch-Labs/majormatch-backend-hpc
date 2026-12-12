@@ -5,6 +5,7 @@ Chạy trên AWS EC2, đóng vai trò Cổng Lưu trữ Bền vững & Điều p
 - Chuyển tiếp tác vụ AI nặng (LLM, RAG, Cosine Matrix) về Private HPC Compute Node (Legion PC).
 """
 
+import asyncio
 import os
 import sqlite3
 import json
@@ -13,13 +14,16 @@ import hashlib
 import hmac
 import re
 import secrets
-from contextlib import closing
+from contextlib import asynccontextmanager, closing, suppress
 from typing import Dict, Any, Optional, List
 
 from fastapi import FastAPI, Request, HTTPException, status, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
+from starlette.concurrency import run_in_threadpool
+from cloud_jobs import CloudJobs
+from cloud_metrics import metric, request_id, request_id_context
 from pydantic import BaseModel, ConfigDict, Field
 
 HPC_BASE_URL = os.getenv("HPC_BASE_URL", "http://127.0.0.1:8000")
@@ -30,7 +34,34 @@ HPC_ANALYSIS_TIMEOUT = 275.0
 HPC_ROADMAP_TIMEOUT = 120.0
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
+JOB_QUEUE_URL = os.getenv("MAJORMATCH_JOB_QUEUE_URL", "")
+
+@asynccontextmanager
+async def lifespan(app):
+    task = probe = None
+    try:
+        app.state.jobs = None
+        if JOB_QUEUE_URL:
+            import boto3
+            from botocore.config import Config
+            sqs = boto3.client("sqs", endpoint_url=os.getenv("MAJORMATCH_SQS_ENDPOINT") or None,
+                               config=Config(connect_timeout=3, read_timeout=15,
+                                             retries={"total_max_attempts": 2}))
+            app.state.jobs = CloudJobs(get_db, sqs, JOB_QUEUE_URL, run_cloud_job, store_cloud_job)
+            task = asyncio.create_task(app.state.jobs.serve())
+        if os.getenv("MAJORMATCH_METRICS_NAMESPACE"):
+            probe = asyncio.create_task(monitor_hpc())
+        yield
+    finally:
+        for pending in (task, probe):
+            if pending:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="MajorMatch Cloud Gateway Persistence Engine",
     description="Dịch vụ lưu trữ bền vững trên AWS EC2 kết hợp điều phối tính toán Hybrid Cloud.",
     version="2.0.0"
@@ -47,7 +78,18 @@ app.add_middleware(
 
 @app.middleware("http")
 async def prevent_private_response_caching(request: Request, call_next):
-    response = await call_next(request)
+    identity = request_id()
+    request.state.request_id = identity
+    context = request_id_context.set(identity)
+    start = time.monotonic()
+    try:
+        response = await call_next(request)
+    finally:
+        request_id_context.reset(context)
+    response.headers["X-Request-ID"] = identity
+    operation = getattr(request.scope.get("route"), "name", "Unmatched")
+    metric("Gateway", operation, identity, RequestDurationMs=(time.monotonic() - start) * 1000,
+           Requests=1, ServerErrors=int(response.status_code >= 500))
     if request.url.path.startswith("/api/") and request.url.path != "/api/v1/health":
         response.headers["Cache-Control"] = "no-store, no-transform"
     return response
@@ -248,7 +290,11 @@ def hpc_headers() -> dict[str, str]:
     token = os.getenv("MAJORMATCH_HPC_TOKEN", "")
     if len(token) < 32:
         raise HTTPException(503, "Kết nối riêng tới node HPC chưa được cấu hình.")
-    return {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {token}"}
+    identity = request_id_context.get()
+    if identity:
+        headers["X-Request-ID"] = identity
+    return headers
 
 
 async def json_object(request: Request) -> dict[str, Any]:
@@ -583,6 +629,8 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 init_db()
+with closing(get_db()) as job_db:
+    CloudJobs.initialize(job_db)
 
 
 # =============================================================================
@@ -754,6 +802,7 @@ async def cloud_logout(request: Request):
 
 @app.post("/api/v1/profile/upload-transcript")
 async def upload_transcript_proxy(
+    request: Request,
     file: UploadFile = File(...),
     document_type: str = Form("transcript"),
     student_id: Optional[str] = Form(None),
@@ -769,6 +818,20 @@ async def upload_transcript_proxy(
         raise HTTPException(status_code=413, detail="Dung lượng PDF tối đa là 10 MB.")
     if b"%PDF" not in file_bytes[:1024]:
         raise HTTPException(status_code=400, detail="Tệp không có tiêu đề PDF hợp lệ.")
+    jobs = getattr(request.app.state, "jobs", None)
+    if jobs:
+        return await run_in_threadpool(jobs.submit, owner, "Pdf",
+                                       {"filename": filename, "document_type": document_type},
+                                       request.state.request_id, file_bytes)
+    payload = await compute_transcript(filename, file_bytes, document_type)
+    if isinstance(payload, JSONResponse):
+        return payload
+    with closing(get_db()) as conn, conn:
+        save_transcript(conn, owner, payload)
+    return payload
+
+
+async def compute_transcript(filename, file_bytes, document_type):
     data = {"document_type": document_type}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(110.0, connect=5.0)) as client:
@@ -789,24 +852,22 @@ async def upload_transcript_proxy(
     profile = payload.get("profile_data")
     if not isinstance(profile, dict) or profile.get("is_valid_profile") is not True:
         raise HTTPException(status_code=422, detail="Không có kết quả trích xuất CV hợp lệ; hãy kiểm tra tệp và tải lại.")
-    if owner:
-        conn = get_db()
-        try:
-            with conn:
-                conn.execute("""
-                    INSERT INTO user_profiles (student_id, full_name, cumulative_gpa, total_credits, courses_data, detected_skills, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(student_id) DO UPDATE SET
-                        cumulative_gpa=excluded.cumulative_gpa, total_credits=excluded.total_credits,
-                        courses_data=excluded.courses_data, detected_skills=excluded.detected_skills,
-                        updated_at=excluded.updated_at
-                """, (owner, "", profile.get("cumulative_gpa"), profile.get("total_credits", 0),
-                      json.dumps(profile.get("courses", []), ensure_ascii=False),
-                      json.dumps(profile.get("detected_skills", []), ensure_ascii=False),
-                      time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-        finally:
-            conn.close()
     return payload
+
+
+def save_transcript(conn, owner, payload):
+    profile = payload["profile_data"]
+    conn.execute("""
+        INSERT INTO user_profiles (student_id, full_name, cumulative_gpa, total_credits, courses_data, detected_skills, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(student_id) DO UPDATE SET
+            cumulative_gpa=excluded.cumulative_gpa, total_credits=excluded.total_credits,
+            courses_data=excluded.courses_data, detected_skills=excluded.detected_skills,
+            updated_at=excluded.updated_at
+    """, (owner, "", profile.get("cumulative_gpa"), profile.get("total_credits", 0),
+          json.dumps(profile.get("courses", []), ensure_ascii=False),
+          json.dumps(profile.get("detected_skills", []), ensure_ascii=False),
+          time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
 
 
 @app.post("/api/v1/profile/{student_id}", tags=["Profile"])
@@ -876,8 +937,9 @@ async def health_check():
 
     hpc_status = {"device": "Private HPC Compute Node (Legion PC)", "status": "offline"}
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get(f"{HPC_BASE_URL}/api/v1/health")
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{HPC_BASE_URL}/api/v1/health",
+                                    headers={"X-Request-ID": request_id_context.get() or request_id()})
             if resp.status_code == 200:
                 hpc_data = resp.json()
                 hpc_status = hpc_data.get("private_compute_node", {"status": "online"})
@@ -902,11 +964,32 @@ async def health_check():
     }
 
 
+async def monitor_hpc():
+    while True:
+        health = (await health_check())["private_compute_node"]
+        values = {"HpcOnline": int(health.get("status") != "offline"),
+                  "OllamaOnline": int(health.get("ollama_status") == "online")}
+        if health.get("vram_total_mb"):
+            values.update(GpuUsedMb=health["vram_used_mb"], GpuTotalMb=health["vram_total_mb"])
+        metric("Gateway", "ComputeHealth", None, **values)
+        await asyncio.sleep(60)
+
+
 @app.post("/api/v1/assessment/calculate-match")
 async def calculate_match_proxy(request: Request, student_id: str = Depends(require_student)):
     """Use the actual ML engine, never invented skills or baseline radar values."""
     req_json = await json_object(request)
     verify_student_id(student_id, req_json.pop("student_id", None))
+    jobs = getattr(request.app.state, "jobs", None)
+    if jobs:
+        return await run_in_threadpool(jobs.submit, student_id, "Assessment", req_json, request.state.request_id)
+    data = await compute_assessment(req_json, student_id)
+    if not isinstance(data, JSONResponse):
+        save_assessment(data, student_id)
+    return data
+
+
+async def compute_assessment(req_json, student_id):
     with closing(get_db()) as conn:
         profile = conn.execute("SELECT * FROM user_profiles WHERE student_id = ?", (student_id,)).fetchone()
     stored = profile_record(profile) if profile else {}
@@ -930,7 +1013,6 @@ async def calculate_match_proxy(request: Request, student_id: str = Depends(requ
         raise HTTPException(status_code=502, detail="Node tính toán trả dữ liệu không hợp lệ.") from exc
     if response.status_code != 200:
         return JSONResponse(status_code=response.status_code, content=data)
-    save_assessment(data, student_id)
     return data
 
 
@@ -971,22 +1053,24 @@ def save_assessment(request_body: Dict[str, Any], student_id: str):
     if student_id == "calculate-match":
         raise HTTPException(status_code=400, detail="Vui lòng gọi POST /api/v1/assessment/calculate-match")
 
+    with closing(get_db()) as conn, conn:
+        write_assessment(conn, request_body, student_id)
+    return {"status": "success", "student_id": student_id, "saved_on": "AWS_EC2_SQLite"}
+
+
+def write_assessment(conn, request_body, student_id):
     target_career = str(request_body.get("target_career", "devops_cloud"))
     now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     data_str = json.dumps(request_body, ensure_ascii=False)
 
-    conn = get_db()
-    with conn:
-        conn.execute("""
-        INSERT INTO assessments (student_id, target_career, assessment_data, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(student_id) DO UPDATE SET
-            target_career = excluded.target_career,
-            assessment_data = excluded.assessment_data,
-            updated_at = excluded.updated_at;
-        """, (student_id, target_career, data_str, now_str, now_str))
-    conn.close()
-    return {"status": "success", "student_id": student_id, "saved_on": "AWS_EC2_SQLite"}
+    conn.execute("""
+    INSERT INTO assessments (student_id, target_career, assessment_data, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(student_id) DO UPDATE SET
+        target_career = excluded.target_career,
+        assessment_data = excluded.assessment_data,
+        updated_at = excluded.updated_at;
+    """, (student_id, target_career, data_str, now_str, now_str))
 
 
 @app.get("/api/v1/roadmap/{student_id}")
@@ -1264,6 +1348,16 @@ async def generate_roadmap_proxy(request: Request, student_id: str = Depends(req
     major_id = req_json.get("target_major_id")
     if not isinstance(major_id, str) or not major_id.strip():
         raise HTTPException(422, "Thiếu chuyên ngành mục tiêu.")
+    jobs = getattr(request.app.state, "jobs", None)
+    if jobs:
+        return await run_in_threadpool(jobs.submit, student_id, "Roadmap", req_json, request.state.request_id)
+    data = await compute_roadmap(req_json, student_id)
+    with closing(get_db()) as conn, conn:
+        return save_roadmap(conn, student_id, data)
+
+
+async def compute_roadmap(req_json, student_id):
+    major_id = req_json["target_major_id"]
     with closing(get_db()) as conn:
         account = conn.execute("SELECT cohort FROM users WHERE student_id = ?", (student_id,)).fetchone()
         profile = conn.execute("SELECT * FROM user_profiles WHERE student_id = ?", (student_id,)).fetchone()
@@ -1315,26 +1409,7 @@ async def generate_roadmap_proxy(request: Request, student_id: str = Depends(req
                 raise HTTPException(502, "Lộ trình thiếu dữ liệu chương trình, khóa hoặc nguồn hợp lệ.")
             if readiness_value is not None and (not isinstance(readiness_value, (int, float)) or not 0 <= readiness_value <= 100):
                 raise HTTPException(502, "Điểm lộ trình không hợp lệ.")
-            now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            with closing(get_db()) as conn, conn:
-                conn.execute("""
-                INSERT INTO roadmaps (student_id, target_major_id, target_major_name, job_readiness_percentage, initial_readiness_score,
-                    curriculum_cohort_year, curriculum_sources, phases_data, completed_items, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
-                ON CONFLICT(student_id, target_major_id) DO UPDATE SET
-                    target_major_name = excluded.target_major_name,
-                    job_readiness_percentage = excluded.job_readiness_percentage,
-                    initial_readiness_score = excluded.initial_readiness_score,
-                    curriculum_cohort_year = excluded.curriculum_cohort_year,
-                    curriculum_sources = excluded.curriculum_sources,
-                    phases_data = excluded.phases_data,
-                    completed_items = excluded.completed_items,
-                    updated_at = excluded.updated_at;
-                """, (student_id, target_major_id, target_major_name, readiness_value, readiness_value, cohort,
-                      json.dumps(sources), json.dumps(phases, ensure_ascii=False), now_str, now_str))
-                row = conn.execute("SELECT * FROM roadmaps WHERE student_id = ? AND target_major_id = ?",
-                                   (student_id, major_id)).fetchone()
-                return roadmap_record(row)
+            return data
     except HTTPException:
         raise
     except httpx.TimeoutException as exc:
@@ -1343,6 +1418,72 @@ async def generate_roadmap_proxy(request: Request, student_id: str = Depends(req
         raise HTTPException(status_code=503, detail="Không kết nối được AI backend/Qwen; không tạo lộ trình mẫu.") from exc
     except (ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=502, detail="AI backend trả dữ liệu lộ trình không hợp lệ.") from exc
+
+
+
+def save_roadmap(conn, student_id, data):
+    target_major_id = data["target_major_id"]
+    target_major_name = data["target_major"]
+    readiness_value = data.get("job_readiness_percentage")
+    phases = data.get("phases", data.get("semesters"))
+    sources = data["curriculum_sources"]
+    cohort = data["curriculum_cohort_year"]
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    conn.execute("""
+    INSERT INTO roadmaps (student_id, target_major_id, target_major_name, job_readiness_percentage, initial_readiness_score,
+        curriculum_cohort_year, curriculum_sources, phases_data, completed_items, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
+    ON CONFLICT(student_id, target_major_id) DO UPDATE SET
+        target_major_name = excluded.target_major_name,
+        job_readiness_percentage = excluded.job_readiness_percentage,
+        initial_readiness_score = excluded.initial_readiness_score,
+        curriculum_cohort_year = excluded.curriculum_cohort_year,
+        curriculum_sources = excluded.curriculum_sources,
+        phases_data = excluded.phases_data,
+        completed_items = excluded.completed_items,
+        updated_at = excluded.updated_at;
+    """, (student_id, target_major_id, target_major_name, readiness_value, readiness_value, cohort,
+          json.dumps(sources), json.dumps(phases, ensure_ascii=False), now_str, now_str))
+    row = conn.execute("SELECT * FROM roadmaps WHERE student_id = ? AND target_major_id = ?",
+                       (student_id, target_major_id)).fetchone()
+    return roadmap_record(row)
+
+
+async def run_cloud_job(kind, owner, payload, attachment, identity):
+    context = request_id_context.set(identity)
+    try:
+        if kind == "Pdf":
+            call = compute_transcript(payload["filename"], attachment, payload["document_type"])
+        elif kind == "Assessment":
+            call = compute_assessment(payload, owner)
+        else:
+            call = compute_roadmap(payload, owner)
+        result = await asyncio.wait_for(call, timeout=330)
+        if isinstance(result, JSONResponse):
+            body = json.loads(result.body)
+            raise HTTPException(result.status_code, body.get("detail", "Node tính toán từ chối tác vụ."))
+        return result
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "Node tính toán quá thời gian.") from exc
+    finally:
+        request_id_context.reset(context)
+
+
+def store_cloud_job(conn, kind, owner, result):
+    if kind == "Pdf":
+        save_transcript(conn, owner, result)
+    elif kind == "Assessment":
+        write_assessment(conn, result, owner)
+    else:
+        return save_roadmap(conn, owner, result)
+
+
+@app.get("/api/v1/jobs/{job_id}")
+async def get_cloud_job(job_id: str, request: Request, owner: str = Depends(require_student)):
+    jobs = getattr(request.app.state, "jobs", None)
+    if not jobs:
+        raise HTTPException(404, "Không tìm thấy tác vụ.")
+    return await run_in_threadpool(jobs.status, job_id, owner)
 
 
 
