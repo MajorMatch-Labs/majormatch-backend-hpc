@@ -5,22 +5,27 @@ import csv
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
 import chromadb
 
-from ollama_embeddings import OLLAMA_EMBEDDING_MODEL, embed_texts
-
-
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
+from ollama_embeddings import OLLAMA_EMBEDDING_MODEL, embed_texts
+from vku_source_scope import degree_tracks
+
 SOURCE_DIR = BACKEND_DIR / "data_sources" / "vku-curricula"
 DEFAULT_REVIEW_MANIFEST = SOURCE_DIR / "review" / "SOURCE_REVIEW.csv"
 COLLECTION_NAME = "vku_curriculum_documents_v1"
 DEFAULT_CHUNK_CHARS = 1800
 DEFAULT_OVERLAP_CHARS = 240
+COURSE_TABLE_COLUMNS = (
+    "Số TT", "Mã HP", "Học phần", "LT", "TH", "Tổng", "Bắt buộc",
+    "Tự chọn bắt buộc", "Tư chọn tự do", "Tiên quyết", "Học trước", "Song hành", "",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -75,6 +80,7 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
     source_url = review_row["source_url"].strip()
     source_hash = review_row["source_sha256"].strip()
     source_key = review_row["source_key"].strip()
+    tracks = degree_tracks(source_title)
     if not source_path.is_file():
         raise FileNotFoundError(f"Approved source has no extracted text file: {source_path}")
     if _sha256(source_path) != review_row["extracted_sha256"].strip():
@@ -91,6 +97,7 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
         raise ValueError(f"Approved source {source_key} is missing a title or source URL.")
 
     with source_path.open("r", encoding="utf-8-sig") as handle:
+        course_table = None
         for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
@@ -105,6 +112,22 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
                 continue
 
             locator = str(record.get("source_locator") or "").strip()
+            table = locator.partition(".row.")[0]
+            cells = record.get("cells") or []
+            course_code = course_name = None
+            if (
+                len(cells) == len(COURSE_TABLE_COLUMNS)
+                and tuple(cells[3:-1]) == COURSE_TABLE_COLUMNS[3:-1]
+            ):
+                course_table = table
+            elif course_table and table == course_table and len(cells) == len(COURSE_TABLE_COLUMNS):
+                candidate = str(cells[1]).strip()
+                if re.fullmatch(r"[A-Z]{2,5}\d{3,5}", candidate, re.IGNORECASE) and str(cells[2]).strip():
+                    course_code, course_name = candidate.upper(), str(cells[2]).strip()
+                    text = "\n".join(
+                        f"{label}: {value or '(ô trống trong bản gốc)'}"
+                        for label, value in zip((*COURSE_TABLE_COLUMNS[:-1], "Học kỳ"), cells)
+                    )
             page = record.get("page")
             if not locator and page not in (None, ""):
                 locator = f"page.{page}"
@@ -133,6 +156,11 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
                         metadata["page"] = int(page)
                     except (ValueError, TypeError):
                         pass
+                if course_code:
+                    metadata["course_code"] = course_code
+                    metadata["course_name"] = course_name
+                if len(tracks) == 1:
+                    metadata["degree_track"] = next(iter(tracks))
                 catalog_program_id = record.get("program_id")
                 if catalog_program_id:
                     metadata["catalog_program_id"] = str(catalog_program_id)

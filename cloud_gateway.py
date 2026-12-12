@@ -11,18 +11,23 @@ import json
 import time
 import hashlib
 import hmac
+import re
 import secrets
+from contextlib import closing
 from typing import Dict, Any, Optional, List
 
 from fastapi import FastAPI, Request, HTTPException, status, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 HPC_BASE_URL = os.getenv("HPC_BASE_URL", "http://127.0.0.1:8000")
 DB_PATH = os.getenv("MAJORMATCH_DB_PATH", os.path.expanduser("~/data/majormatch.db"))
 BACKUP_DIR = os.getenv("MAJORMATCH_BACKUP_DIR", os.path.expanduser("~/data/backups"))
+STUDENT_SESSION_SECONDS = 24 * 60 * 60
+HPC_ANALYSIS_TIMEOUT = 275.0
+HPC_ROADMAP_TIMEOUT = 120.0
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
 app = FastAPI(
@@ -40,6 +45,14 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def prevent_private_response_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/") and request.url.path != "/api/v1/health":
+        response.headers["Cache-Control"] = "no-store, no-transform"
+    return response
+
+
 # =============================================================================
 # QUẢN TRỊ CSDL SQLITE TRÊN AWS EC2
 # =============================================================================
@@ -55,18 +68,44 @@ def get_db():
 def init_db():
     conn = get_db()
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = conn.execute("PRAGMA table_info(roadmaps)").fetchall()
+        legacy_roadmaps = bool(columns) and not any(row["name"] == "target_major_id" and row["pk"] for row in columns)
+        if legacy_roadmaps:
+            conn.execute("ALTER TABLE roadmaps RENAME TO roadmaps_legacy")
         conn.execute("""
         CREATE TABLE IF NOT EXISTS roadmaps (
-            student_id TEXT PRIMARY KEY,
+            student_id TEXT NOT NULL,
             target_major_id TEXT NOT NULL,
             target_major_name TEXT NOT NULL,
-            job_readiness_percentage REAL NOT NULL,
+            job_readiness_percentage REAL,
+            initial_readiness_score REAL,
+            curriculum_cohort_year INTEGER,
+            curriculum_sources TEXT NOT NULL DEFAULT '[]',
             phases_data TEXT NOT NULL,
             completed_items TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (student_id, target_major_id)
         );
         """)
+        if legacy_roadmaps:
+            old_columns = {row["name"] for row in columns}
+            cohort = "curriculum_cohort_year" if "curriculum_cohort_year" in old_columns else "NULL"
+            sources = "COALESCE(curriculum_sources, '[]')" if "curriculum_sources" in old_columns else "'[]'"
+            conn.execute(f"""
+                INSERT INTO roadmaps (student_id, target_major_id, target_major_name,
+                    job_readiness_percentage, initial_readiness_score, curriculum_cohort_year, curriculum_sources,
+                    phases_data, completed_items, created_at, updated_at)
+                SELECT student_id, target_major_id, target_major_name,
+                    job_readiness_percentage, job_readiness_percentage, {cohort}, {sources},
+                    phases_data, completed_items, created_at, updated_at
+                FROM roadmaps_legacy
+            """)
+            conn.execute("DROP TABLE roadmaps_legacy")
+        elif columns and not any(row["name"] == "initial_readiness_score" for row in columns):
+            conn.execute("ALTER TABLE roadmaps ADD COLUMN initial_readiness_score REAL")
+            conn.execute("UPDATE roadmaps SET initial_readiness_score = job_readiness_percentage")
         conn.execute("""
         CREATE TABLE IF NOT EXISTS assessments (
             student_id TEXT PRIMARY KEY,
@@ -132,6 +171,13 @@ def init_db():
             created_at TEXT NOT NULL
         );
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS student_sessions (
+                token_hash TEXT PRIMARY KEY,
+                student_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            )
+        """)
         try:
             conn.execute("ALTER TABLE chat_history ADD COLUMN session_id TEXT DEFAULT 'default';")
         except Exception:
@@ -156,6 +202,111 @@ def init_db():
 
 ADMIN_ALLOWED_TABLES = ["users", "user_profiles", "roadmaps", "assessments", "chat_history", "riasec_surveys"]
 ADMIN_DELETABLE_TABLES = ["user_profiles", "roadmaps", "assessments", "chat_history", "riasec_surveys"]
+
+
+def student_token_hash(request: Request) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.casefold() != "bearer" or not token.startswith("mm_student_v1.") or len(token) != 57:
+        raise HTTPException(401, "Vui lòng đăng nhập lại để tiếp tục.")
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def issue_student_session(student_id: str) -> str:
+    token = f"mm_student_v1.{secrets.token_urlsafe(32)}"
+    now = int(time.time())
+    with closing(get_db()) as conn, conn:
+        conn.execute("DELETE FROM student_sessions WHERE expires_at <= ?", (now,))
+        conn.execute("INSERT INTO student_sessions VALUES (?, ?, ?)", (
+            hashlib.sha256(token.encode()).hexdigest(), student_id, now + STUDENT_SESSION_SECONDS,
+        ))
+    return token
+
+
+def require_student(request: Request) -> str:
+    token_hash = student_token_hash(request)
+    with closing(get_db()) as conn:
+        row = conn.execute("""
+            SELECT s.student_id FROM student_sessions s JOIN users u ON u.student_id = s.student_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND COALESCE(u.role, 'student') = 'student'
+        """, (token_hash, int(time.time()))).fetchone()
+    if not row:
+        raise HTTPException(401, "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.")
+    return row["student_id"]
+
+
+def verify_student_id(student_id: str, requested_id: Any) -> None:
+    if requested_id is not None and requested_id != student_id:
+        raise HTTPException(403, "Bạn không có quyền truy cập hồ sơ này.")
+
+
+def require_owner(student_id: str, owner: str = Depends(require_student)) -> str:
+    verify_student_id(owner, student_id)
+    return owner
+
+
+def hpc_headers() -> dict[str, str]:
+    token = os.getenv("MAJORMATCH_HPC_TOKEN", "")
+    if len(token) < 32:
+        raise HTTPException(503, "Kết nối riêng tới node HPC chưa được cấu hình.")
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def json_object(request: Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Dữ liệu JSON không hợp lệ.")
+    return data
+
+
+def student_cohort(student_id: str, recorded_cohort: Optional[str]) -> Optional[int]:
+    match = re.fullmatch(r"(\d{2})[A-Z]{2,4}\d+", student_id, re.I)
+    if match:
+        return 2000 + int(match[1])
+    match = re.fullmatch(r"K?(?:20)?(\d{2})", (recorded_cohort or "").strip(), re.I)
+    return 2000 + int(match[1]) if match else None
+
+
+def profile_record(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "student_id": row["student_id"], "full_name": row["full_name"],
+        "cumulative_gpa": row["cumulative_gpa"], "total_credits": row["total_credits"],
+        "courses": json.loads(row["courses_data"] or "[]"),
+        "detected_skills": json.loads(row["detected_skills"] or "[]"),
+        "riasec_scores": json.loads(row["riasec_scores"] or "{}"),
+        "career_tags": json.loads(row["career_tags"] or "[]"), "updated_at": row["updated_at"],
+    }
+
+
+def roadmap_record(row: sqlite3.Row) -> dict[str, Any]:
+    phases = json.loads(row["phases_data"])
+    return {
+        "student_id": row["student_id"], "target_major_id": row["target_major_id"],
+        "target_major": row["target_major_name"], "curriculum_cohort_year": row["curriculum_cohort_year"],
+        "curriculum_sources": json.loads(row["curriculum_sources"]),
+        "job_readiness_percentage": row["job_readiness_percentage"],
+        "readiness_score": row["job_readiness_percentage"], "phases": phases, "semesters": phases,
+        "initial_readiness_score": row["initial_readiness_score"],
+        "completed_items": json.loads(row["completed_items"]),
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+    }
+
+
+def student_roadmaps(conn: sqlite3.Connection, student_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute("""
+        SELECT * FROM roadmaps WHERE student_id = ? ORDER BY updated_at DESC, target_major_id
+    """, (student_id,))
+    return [roadmap_record(row) for row in rows]
+
+
+def roadmap_for_major(conn: sqlite3.Connection, student_id: str, major_id: Optional[str]) -> Optional[dict[str, Any]]:
+    if major_id:
+        row = conn.execute("SELECT * FROM roadmaps WHERE student_id = ? AND target_major_id = ?", (student_id, major_id)).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM roadmaps WHERE student_id = ? ORDER BY updated_at DESC, target_major_id LIMIT 1", (student_id,)).fetchone()
+    return roadmap_record(row) if row is not None else None
 
 
 def issue_admin_token(password_hash: str) -> str:
@@ -381,7 +532,7 @@ async def get_admin_table_records(
 
 
 @app.delete("/api/v1/admin/table/{table_name}/{record_id}")
-async def delete_admin_table_record(table_name: str, record_id: str, _: None = Depends(require_admin)):
+async def delete_admin_table_record(table_name: str, record_id: str, major_id: Optional[str] = None, _: None = Depends(require_admin)):
     """Xóa an toàn một bản ghi khỏi bảng chỉ định theo khóa chính."""
     if table_name not in ADMIN_DELETABLE_TABLES:
         raise HTTPException(
@@ -389,14 +540,15 @@ async def delete_admin_table_record(table_name: str, record_id: str, _: None = D
             detail=f"Bảng '{table_name}' không hợp lệ."
         )
 
-    conn = get_db()
-    cursor = conn.cursor()
-
-    pk_field = "id" if table_name == "chat_history" else "student_id"
-    cursor.execute(f"DELETE FROM {table_name} WHERE {pk_field} = ?", (record_id,))
-    deleted = cursor.rowcount
-    conn.commit()
-    conn.close()
+    with closing(get_db()) as conn, conn:
+        pk_field = "id" if table_name == "chat_history" else "student_id"
+        if table_name == "roadmaps":
+            if not major_id:
+                raise HTTPException(422, "Chọn chuyên ngành của lộ trình cần xóa.")
+            deleted = conn.execute("DELETE FROM roadmaps WHERE student_id = ? AND target_major_id = ?",
+                                   (record_id, major_id)).rowcount
+        else:
+            deleted = conn.execute(f"DELETE FROM {table_name} WHERE {pk_field} = ?", (record_id,)).rowcount
 
     if deleted == 0:
         raise HTTPException(
@@ -461,7 +613,7 @@ async def cloud_register_user(request: Request):
 
     if not clean_student_id or not clean_email or not password or not full_name:
         raise HTTPException(status_code=400, detail="Vui lòng điền đầy đủ Mã sinh viên, Email, Mật khẩu và Họ tên.")
-    if len(password) < 6:
+    if not 6 <= len(password) <= 256:
         raise HTTPException(status_code=400, detail="Mật khẩu phải có độ dài tối thiểu 6 ký tự.")
 
     conn = get_db()
@@ -475,17 +627,30 @@ async def cloud_register_user(request: Request):
         else:
             raise HTTPException(status_code=409, detail=f"Email '{clean_email}' đã được đăng ký.")
 
+    # Legacy unclaimed data cannot be assigned by self-registering its identifier.
+    existing_id = any(conn.execute(f"SELECT 1 FROM {table} WHERE student_id = ? COLLATE NOCASE LIMIT 1",
+                                   (clean_student_id,)).fetchone()
+                      for table in ("users", "user_profiles", "assessments", "roadmaps", "riasec_surveys", "chat_history"))
+    if existing_id:
+        conn.close()
+        raise HTTPException(409, "Mã sinh viên này đã có dữ liệu. Vui lòng liên hệ quản trị để xác minh tài khoản.")
+
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     pwd_hash = hash_password(password)
 
-    cursor.execute("""
-    INSERT INTO users (student_id, email, password_hash, full_name, university, major, cohort, role, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    """, (clean_student_id, clean_email, pwd_hash, full_name, university, major, cohort, "student", now, now))
-    conn.commit()
-    conn.close()
+    try:
+        cursor.execute("""
+        INSERT INTO users (student_id, email, password_hash, full_name, university, major, cohort, role, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """, (clean_student_id.upper(), clean_email, pwd_hash, full_name, university, major, cohort, "student", now, now))
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "Mã sinh viên hoặc email đã được đăng ký.") from exc
+    finally:
+        conn.close()
+    clean_student_id = clean_student_id.upper()
 
-    token = f"mm_token_{int(time.time())}_{secrets.token_hex(16)}"
+    token = issue_student_session(clean_student_id)
     return {
         "status": "success",
         "token": token,
@@ -531,7 +696,7 @@ async def cloud_login_user(request: Request):
 
     user_role = row["role"] if "role" in row.keys() and row["role"] else ("admin" if row["student_id"] == "admin" else "student")
 
-    token = issue_admin_token(row["password_hash"]) if user_role == "admin" and row["student_id"] == "admin" else f"mm_token_{int(time.time())}_{secrets.token_hex(16)}"
+    token = issue_admin_token(row["password_hash"]) if user_role == "admin" and row["student_id"] == "admin" else issue_student_session(row["student_id"])
     if user_role == "admin" and row["student_id"] == "admin":
         record_admin_event("login", "admin")
     return {
@@ -551,8 +716,12 @@ async def cloud_login_user(request: Request):
 
 
 @app.get("/api/v1/auth/me/{student_id}", tags=["Auth"])
-async def cloud_get_user_me(student_id: str):
+async def cloud_get_user_me(request: Request, student_id: str):
     """Truy xuất thông tin người dùng theo MSSV."""
+    if student_id == "admin":
+        require_admin(request)
+    else:
+        verify_student_id(require_student(request), student_id)
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
@@ -572,6 +741,13 @@ async def cloud_get_user_me(student_id: str):
     return d
 
 
+@app.post("/api/v1/auth/logout", tags=["Auth"])
+async def cloud_logout(request: Request):
+    with closing(get_db()) as conn, conn:
+        conn.execute("DELETE FROM student_sessions WHERE token_hash = ?", (student_token_hash(request),))
+    return {"status": "success"}
+
+
 # =============================================================================
 # ENDPOINT NHÓM 3: TIẾP NHẬN BẢNG ĐIỂM & ĐIỀU PHỐI HYBRID CLOUD
 # =============================================================================
@@ -581,8 +757,10 @@ async def upload_transcript_proxy(
     file: UploadFile = File(...),
     document_type: str = Form("transcript"),
     student_id: Optional[str] = Form(None),
+    owner: str = Depends(require_student),
 ):
     """Forward real evidence to HPC; failed extraction never becomes mock success."""
+    verify_student_id(owner, student_id)
     filename = file.filename or ""
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=415, detail="Hệ thống chỉ chấp nhận tệp PDF.")
@@ -592,13 +770,11 @@ async def upload_transcript_proxy(
     if b"%PDF" not in file_bytes[:1024]:
         raise HTTPException(status_code=400, detail="Tệp không có tiêu đề PDF hợp lệ.")
     data = {"document_type": document_type}
-    if student_id:
-        data["student_id"] = student_id
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(110.0, connect=5.0)) as client:
             response = await client.post(
                 f"{HPC_BASE_URL}/api/v1/profile/upload-transcript",
-                files={"file": (filename, file_bytes, "application/pdf")}, data=data,
+                files={"file": (filename, file_bytes, "application/pdf")}, data=data, headers=hpc_headers(),
             )
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="Đọc PDF/OCR quá thời gian. Hãy thử lại hoặc giảm số trang; hồ sơ chưa được thay thế.") from exc
@@ -613,7 +789,7 @@ async def upload_transcript_proxy(
     profile = payload.get("profile_data")
     if not isinstance(profile, dict) or profile.get("is_valid_profile") is not True:
         raise HTTPException(status_code=422, detail="Không có kết quả trích xuất CV hợp lệ; hãy kiểm tra tệp và tải lại.")
-    if student_id:
+    if owner:
         conn = get_db()
         try:
             with conn:
@@ -624,7 +800,7 @@ async def upload_transcript_proxy(
                         cumulative_gpa=excluded.cumulative_gpa, total_credits=excluded.total_credits,
                         courses_data=excluded.courses_data, detected_skills=excluded.detected_skills,
                         updated_at=excluded.updated_at
-                """, (student_id, "", profile.get("cumulative_gpa"), profile.get("total_credits", 0),
+                """, (owner, "", profile.get("cumulative_gpa"), profile.get("total_credits", 0),
                       json.dumps(profile.get("courses", []), ensure_ascii=False),
                       json.dumps(profile.get("detected_skills", []), ensure_ascii=False),
                       time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
@@ -634,12 +810,10 @@ async def upload_transcript_proxy(
 
 
 @app.post("/api/v1/profile/{student_id}", tags=["Profile"])
-async def cloud_save_profile(student_id: str, request: Request):
+async def cloud_save_profile(request: Request, student_id: str = Depends(require_owner)):
     """Lưu trữ hoặc cập nhật hồ sơ bảng điểm/CV vào CSDL SQLite trên AWS EC2."""
-    try:
-        data = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Dữ liệu JSON không hợp lệ.")
+    data = await json_object(request)
+    verify_student_id(student_id, data.get("student_id"))
 
     full_name = str(data.get("full_name", f"Sinh viên {student_id}")).strip()
     gpa_value = data.get("cumulative_gpa", data.get("gpa"))
@@ -680,6 +854,15 @@ async def cloud_save_profile(student_id: str, request: Request):
     return {"status": "success", "student_id": student_id, "message": "Đã lưu hồ sơ sinh viên vào CSDL Cloud."}
 
 
+@app.get("/api/v1/profile/{student_id}", tags=["Profile"])
+async def cloud_get_profile(student_id: str = Depends(require_owner)):
+    with closing(get_db()) as conn:
+        row = conn.execute("SELECT * FROM user_profiles WHERE student_id = ?", (student_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Chưa có hồ sơ học tập.")
+    return {"profile": profile_record(row)}
+
+
 # =============================================================================
 # ENDPOINT NHÓM 1: TRUY VẤN & CẬP NHẬT TRỰC TIẾP TỪ CSDL CLOUD (OFFLINE-RESILIENT)
 # =============================================================================
@@ -698,6 +881,8 @@ async def health_check():
             if resp.status_code == 200:
                 hpc_data = resp.json()
                 hpc_status = hpc_data.get("private_compute_node", {"status": "online"})
+                token = os.getenv("MAJORMATCH_HPC_TOKEN", "")
+                hpc_status["gateway_link"] = "configured" if len(token) >= 32 else "unconfigured"
     except Exception:
         hpc_status = {
             "device": "Private HPC Compute Node (Legion PC)",
@@ -718,19 +903,23 @@ async def health_check():
 
 
 @app.post("/api/v1/assessment/calculate-match")
-async def calculate_match_proxy(request: Request):
+async def calculate_match_proxy(request: Request, student_id: str = Depends(require_student)):
     """Use the actual ML engine, never invented skills or baseline radar values."""
-    body_bytes = await request.body()
+    req_json = await json_object(request)
+    verify_student_id(student_id, req_json.pop("student_id", None))
+    with closing(get_db()) as conn:
+        profile = conn.execute("SELECT * FROM user_profiles WHERE student_id = ?", (student_id,)).fetchone()
+    stored = profile_record(profile) if profile else {}
+    req_json["courses"] = [
+        {"course_code": course["course_code"], "grade_point": course.get("grade_point", course.get("point_grade"))}
+        for course in stored.get("courses", []) if isinstance(course, dict) and course.get("course_code")
+        and isinstance(course.get("grade_point", course.get("point_grade")), (int, float))
+    ]
+    req_json["detected_skills"] = stored.get("detected_skills", [])
     try:
-        req_json = json.loads(body_bytes)
-        if not isinstance(req_json, dict):
-            raise ValueError("Expected an object")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Dữ liệu JSON không hợp lệ.") from exc
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
-            response = await client.post(f"{HPC_BASE_URL}/api/v1/assessment/calculate-match", content=body_bytes,
-                                         headers={"Content-Type": "application/json"})
+        async with httpx.AsyncClient(timeout=httpx.Timeout(HPC_ANALYSIS_TIMEOUT, connect=5.0)) as client:
+            response = await client.post(f"{HPC_BASE_URL}/api/v1/assessment/calculate-match", json=req_json,
+                                         headers=hpc_headers())
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="Node tính toán quá thời gian. Vui lòng thử lại.") from exc
     except httpx.RequestError as exc:
@@ -741,14 +930,13 @@ async def calculate_match_proxy(request: Request):
         raise HTTPException(status_code=502, detail="Node tính toán trả dữ liệu không hợp lệ.") from exc
     if response.status_code != 200:
         return JSONResponse(status_code=response.status_code, content=data)
-    if req_json.get("student_id"):
-        await save_assessment_endpoint(req_json["student_id"], data)
+    save_assessment(data, student_id)
     return data
 
 
 @app.get("/api/v1/assessment/{student_id}")
 @app.get("/api/v1/student/{student_id}/assessment")
-async def get_assessment_endpoint(student_id: str):
+async def get_assessment_endpoint(student_id: str = Depends(require_owner)):
     """Lấy kết quả đánh giá kỹ năng từ CSDL SQLite trên AWS EC2."""
     if student_id == "calculate-match":
         raise HTTPException(status_code=400, detail="Vui lòng gọi POST /api/v1/assessment/calculate-match")
@@ -773,8 +961,13 @@ async def get_assessment_endpoint(student_id: str):
 
 @app.post("/api/v1/assessment/{student_id}")
 @app.post("/api/v1/student/{student_id}/assessment")
-async def save_assessment_endpoint(student_id: str, request_body: Dict[str, Any]):
-    """Lưu hoặc cập nhật kết quả đánh giá kỹ năng vào CSDL SQLite trên AWS EC2."""
+async def save_assessment_endpoint(request_body: Dict[str, Any], student_id: str = Depends(require_owner)):
+    verify_student_id(student_id, request_body.get("student_id"))
+    raise HTTPException(405, "Hãy dùng API phân tích để lưu kết quả đánh giá mới.")
+
+
+def save_assessment(request_body: Dict[str, Any], student_id: str):
+    """Persist the result produced by the private compute node."""
     if student_id == "calculate-match":
         raise HTTPException(status_code=400, detail="Vui lòng gọi POST /api/v1/assessment/calculate-match")
 
@@ -797,115 +990,61 @@ async def save_assessment_endpoint(student_id: str, request_body: Dict[str, Any]
 
 
 @app.get("/api/v1/roadmap/{student_id}")
-async def get_roadmap_endpoint(student_id: str):
-    """Lấy lộ trình học tập từ CSDL SQLite trên AWS EC2."""
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT student_id, target_major_id, target_major_name, job_readiness_percentage,
-           phases_data, completed_items, created_at, updated_at
-    FROM roadmaps WHERE student_id = ?
-    """, (student_id,))
-    row = cursor.fetchone()
-    conn.close()
+async def get_roadmap_endpoint(major_id: Optional[str] = None, student_id: str = Depends(require_owner)):
+    with closing(get_db()) as conn:
+        roadmap = roadmap_for_major(conn, student_id, major_id)
+    if roadmap is None:
+        raise HTTPException(404, "Chưa có lộ trình đã lưu cho chuyên ngành này.")
+    return roadmap
 
-    if not row:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Chưa có lộ trình học tập nào được lưu cho sinh viên {student_id}."
-        )
 
-    try:
-        phases = json.loads(row["phases_data"])
-        completed = json.loads(row["completed_items"])
-    except Exception:
-        phases = []
-        completed = {}
+@app.get("/api/v1/roadmaps/{student_id}")
+async def list_roadmaps(student_id: str = Depends(require_owner)):
+    with closing(get_db()) as conn:
+        return {"roadmaps": student_roadmaps(conn, student_id)}
 
-    return {
-        "student_id": row["student_id"],
-        "target_major": row["target_major_name"],
-        "target_major_id": row["target_major_id"],
-        "job_readiness_percentage": row["job_readiness_percentage"],
-        "readiness_score": row["job_readiness_percentage"],
-        "semesters": phases,
-        "phases": phases,
-        "completed_items": completed,
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"]
-    }
+
+class RoadmapProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_major_id: str = Field(min_length=1)
+    completed_items: dict[str, bool]
 
 
 @app.post("/api/v1/roadmap/{student_id}/progress")
-async def update_roadmap_progress_endpoint(student_id: str, request_body: Dict[str, Any]):
-    """Cập nhật tiến độ hoàn thành checkbox trên AWS EC2 & tự động hòa trộn sang assessments."""
-    completed_items = request_body.get("completed_items", {})
-    readiness_score = float(request_body.get("readiness_score", 0.0))
+async def update_roadmap_progress_endpoint(progress: RoadmapProgress, student_id: str = Depends(require_owner)):
+    """Persist progress for the selected roadmap without changing the assessment."""
     now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    completed_str = json.dumps(completed_items)
-
-    conn = get_db()
-    with conn:
-        conn.execute("""
+    with closing(get_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT phases_data, initial_readiness_score FROM roadmaps WHERE student_id = ? AND target_major_id = ?",
+                           (student_id, progress.target_major_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Chưa có lộ trình đã lưu cho chuyên ngành này.")
+        items = set()
+        for phase in json.loads(row["phases_data"]):
+            items.update(course["course_code"] for course in phase.get("recommended_courses") or [] if course.get("course_code"))
+            items.update(phase.get("certifications") or [])
+            projects = phase.get("practical_projects") or ([phase["practical_project"]] if phase.get("practical_project") else [])
+            items.update(project["project_title"] for project in projects if project.get("project_title"))
+        if set(progress.completed_items) - items:
+            raise HTTPException(422, "Có đầu việc không thuộc lộ trình đang cập nhật.")
+        base = row["initial_readiness_score"]
+        fraction = sum(progress.completed_items.values()) / len(items) if items else 0
+        score = round(base + fraction * (100 - base), 1) if base is not None else None
+        updated = conn.execute("""
         UPDATE roadmaps
         SET completed_items = ?,
             job_readiness_percentage = ?,
             updated_at = ?
-        WHERE student_id = ?;
-        """, (completed_str, readiness_score, now_str, student_id))
-
-        # Tự động hòa trộn sang bảng assessments nếu có
-        try:
-            r_row = conn.execute("SELECT target_major_id FROM roadmaps WHERE student_id = ?", (student_id,)).fetchone()
-            a_row = conn.execute("SELECT assessment_data, target_career FROM assessments WHERE student_id = ?", (student_id,)).fetchone()
-            if r_row and a_row:
-                target_major_id = r_row["target_major_id"]
-                data = json.loads(a_row["assessment_data"])
-                matches = data.get("top_matches", [])
-                for m in matches:
-                    if m.get("major_id") == target_major_id:
-                        m["match_percentage"] = round(readiness_score, 1)
-                        m["match_score"] = round(readiness_score, 1)
-                        sg = m.get("skill_gap", {})
-                        raw_missing = sg.get("missing_skills", [])
-                        raw_mastered = sg.get("mastered_skills", [])
-
-                        if readiness_score >= 99.5:
-                            all_s = raw_mastered + raw_missing
-                            sg["mastered_skills"] = list(dict.fromkeys(all_s))
-                            sg["missing_skills"] = []
-                            for axis in m.get("radar_data", []):
-                                axis["user_score"] = max(axis.get("benchmark_score", 8.0), 9.5)
-                            # Cho lên hạng 1
-                            matches.remove(m)
-                            matches.insert(0, m)
-                            for idx, item in enumerate(matches):
-                                item["rank"] = idx + 1
-                            data["skill_breakdown"] = sg
-                            data["radar_chart_data"] = m.get("radar_data", [])
-                        else:
-                            total_s = max(len(raw_missing) + len(raw_mastered), 1)
-                            frac = min(1.0, max(0.0, readiness_score / 100.0))
-                            target_mastered_count = int(frac * total_s)
-                            all_skills = list(dict.fromkeys(raw_mastered + raw_missing))
-                            sg["mastered_skills"] = all_skills[:target_mastered_count]
-                            sg["missing_skills"] = all_skills[target_mastered_count:]
-
-                        m["skill_gap"] = sg
-                        break
-                data["top_matches"] = matches
-                conn.execute(
-                    "UPDATE assessments SET assessment_data = ?, updated_at = ? WHERE student_id = ?",
-                    (json.dumps(data, ensure_ascii=False), now_str, student_id)
-                )
-        except Exception:
-            pass
-
-    conn.close()
+        WHERE student_id = ? AND target_major_id = ?;
+        """, (json.dumps(progress.completed_items), score, now_str, student_id, progress.target_major_id))
+        if not updated.rowcount:
+            raise HTTPException(404, "Chưa có lộ trình đã lưu cho chuyên ngành này.")
     return {
         "status": "success",
         "student_id": student_id,
-        "readiness_score": readiness_score,
+        "target_major_id": progress.target_major_id,
+        "readiness_score": score,
         "saved_tier": "AWS_EC2_SQLite"
     }
 
@@ -914,10 +1053,53 @@ async def update_roadmap_progress_endpoint(student_id: str, request_body: Dict[s
 # ENDPOINT NHÓM 2: CHUYỂN TIẾP TÍNH TOÁN GPU TỚI HPC NODE
 # =============================================================================
 
+@app.get("/api/v1/chat/models")
+async def chat_models_proxy(_: str = Depends(require_student)) -> JSONResponse:
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            upstream = await client.get(f"{HPC_BASE_URL}/api/v1/chat/models", headers=hpc_headers())
+            upstream.raise_for_status()
+            return JSONResponse(upstream.json())
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(503, "Không lấy được danh sách model từ node HPC.")
+
+
 @app.post("/api/v1/chat/stream")
-async def chat_stream_proxy(request: Request):
+async def chat_stream_proxy(request: Request, student_id: str = Depends(require_student)):
     """Chuyển tiếp SSE từ Qwen trên HPC; báo lỗi rõ ràng khi upstream không sẵn sàng."""
-    body_bytes = await request.body()
+    data = await json_object(request)
+    verify_student_id(student_id, data.pop("student_id", None))
+    major_id = data.pop("target_major_id", None)
+    if major_id is not None and not isinstance(major_id, str):
+        raise HTTPException(422, "Mã chuyên ngành không hợp lệ.")
+    with closing(get_db()) as conn, conn:
+        conn.execute("BEGIN")
+        profile = conn.execute("SELECT * FROM user_profiles WHERE student_id = ?", (student_id,)).fetchone()
+        survey = conn.execute("SELECT scores_json FROM riasec_surveys WHERE student_id = ?", (student_id,)).fetchone()
+        roadmap = roadmap_for_major(conn, student_id, major_id)
+        account = conn.execute("SELECT cohort FROM users WHERE student_id = ?", (student_id,)).fetchone()
+        assessment = conn.execute("SELECT assessment_data FROM assessments WHERE student_id = ?", (student_id,)).fetchone()
+    matches = (json.loads(assessment["assessment_data"]).get("top_matches") or []) if assessment else []
+    selected_major = next((item for item in matches if item.get("major_id") == major_id), {})
+    # Only the Gateway supplies model context. Browser inputs select scope.
+    data.pop("context", None)
+    data.pop("student_profile_context", None)
+    data.pop("mastered_skills", None)
+    data["major_focus"] = selected_major.get("major_name") or (roadmap or {}).get("target_major")
+    data["missing_skills"] = selected_major.get("profile_unmatched_skills") or (selected_major.get("skill_gap") or {}).get("missing_skills", [])
+    profile_data = profile_record(profile) if profile else {}
+    data["gateway_profile_context"] = {
+        "profile": {field: profile_data[field] for field in (
+            "courses", "detected_skills", "total_credits", "career_tags", "riasec_scores"
+        ) if field in profile_data},
+        "riasec_survey": {"scores": json.loads(survey["scores_json"])} if survey else {},
+        "roadmap": roadmap or {},
+    }
+    if roadmap:
+        data["gateway_profile_context"]["roadmap"].pop("student_id", None)
+    cohort = student_cohort(student_id, account["cohort"] if account else None)
+    data["curriculum_cohort_year"] = cohort
+    headers = hpc_headers()
 
     async def stream_generator():
         try:
@@ -928,8 +1110,8 @@ async def chat_stream_proxy(request: Request):
                 async with client.stream(
                     "POST",
                     f"{HPC_BASE_URL}/api/v1/chat/stream",
-                    content=body_bytes,
-                    headers={"Content-Type": "application/json"}
+                    json=data,
+                    headers=headers,
                 ) as resp:
                     if resp.status_code == 200:
                         async for chunk in resp.aiter_bytes():
@@ -962,7 +1144,7 @@ async def chat_stream_proxy(request: Request):
 
 
 @app.get("/api/v1/chat/history/{student_id}")
-async def get_chat_history_cloud(student_id: str, session_id: Optional[str] = None):
+async def get_chat_history_cloud(session_id: Optional[str] = None, student_id: str = Depends(require_owner)):
     """Lấy lịch sử hội thoại đã lưu từ CSDL SQLite trên AWS EC2 theo session_id."""
     conn = get_db()
     cursor = conn.cursor()
@@ -1002,12 +1184,13 @@ async def get_chat_history_cloud(student_id: str, session_id: Optional[str] = No
 
 
 @app.post("/api/v1/chat/history/{student_id}")
-async def save_chat_message_cloud(student_id: str, request: Request):
+async def save_chat_message_cloud(request: Request, student_id: str = Depends(require_owner)):
     """Lưu tin nhắn hội thoại vào CSDL SQLite trên AWS EC2 kèm session_id."""
     try:
         data = await request.json()
     except Exception:
         data = {}
+    verify_student_id(student_id, data.get("student_id"))
     role = str(data.get("role", "user"))
     content = str(data.get("content", ""))
     session_id = str(data.get("session_id", "default"))
@@ -1032,7 +1215,7 @@ async def save_chat_message_cloud(student_id: str, request: Request):
 
 
 @app.get("/api/v1/chat/sessions/{student_id}")
-async def get_chat_sessions_cloud(student_id: str):
+async def get_chat_sessions_cloud(student_id: str = Depends(require_owner)):
     """Lấy danh sách các phiên tư vấn AI của sinh viên trên AWS EC2."""
     conn = get_db()
     cursor = conn.cursor()
@@ -1074,21 +1257,39 @@ async def get_chat_sessions_cloud(student_id: str):
 
 
 @app.post("/api/v1/roadmap/generate")
-async def generate_roadmap_proxy(request: Request):
+async def generate_roadmap_proxy(request: Request, student_id: str = Depends(require_student)):
     """Chuyển tiếp yêu cầu tới HPC và chỉ lưu lộ trình do backend trả về."""
-    body_bytes = await request.body()
-    req_json = {}
+    req_json = await json_object(request)
+    verify_student_id(student_id, req_json.pop("student_id", None))
+    major_id = req_json.get("target_major_id")
+    if not isinstance(major_id, str) or not major_id.strip():
+        raise HTTPException(422, "Thiếu chuyên ngành mục tiêu.")
+    with closing(get_db()) as conn:
+        account = conn.execute("SELECT cohort FROM users WHERE student_id = ?", (student_id,)).fetchone()
+        profile = conn.execute("SELECT * FROM user_profiles WHERE student_id = ?", (student_id,)).fetchone()
+        assessment = conn.execute("SELECT assessment_data FROM assessments WHERE student_id = ?", (student_id,)).fetchone()
+    cohort = student_cohort(student_id, account["cohort"] if account else None)
+    requested_cohort = req_json.get("curriculum_cohort_year")
+    if not cohort or (requested_cohort is not None and requested_cohort != cohort):
+        raise HTTPException(422, "Khóa tuyển sinh không khớp với hồ sơ.")
+    req_json["curriculum_cohort_year"] = cohort
+    evidence = profile_record(profile) if profile else {}
+    req_json["completed_course_codes"] = [course["course_code"] for course in evidence.get("courses", [])
+        if isinstance(course, dict) and course.get("course_code")
+        and isinstance(course.get("grade_point", course.get("point_grade")), (int, float))
+        and course.get("grade_point", course.get("point_grade")) > 0]
+    req_json["cumulative_gpa"] = evidence.get("cumulative_gpa")
+    stored_assessment = json.loads(assessment["assessment_data"]) if assessment else {}
+    match = next((item for item in stored_assessment.get("top_matches", []) if item.get("major_id") == major_id), {})
+    req_json["missing_skills"] = match.get("profile_unmatched_skills") or (match.get("skill_gap") or {}).get("missing_skills", [])
+    req_json["initial_readiness_score"] = match.get("match_percentage")
+    req_json["target_major"] = match.get("major_name")
     try:
-        req_json = json.loads(body_bytes.decode()) if body_bytes else {}
-    except Exception:
-        pass
-    student_id = req_json.get("student_id")
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(HPC_ROADMAP_TIMEOUT, connect=5.0)) as client:
             resp = await client.post(
                 f"{HPC_BASE_URL}/api/v1/roadmap/generate",
-                content=body_bytes,
-                headers={"Content-Type": "application/json"}
+                json=req_json,
+                headers=hpc_headers(),
             )
             if resp.status_code != 200:
                 try:
@@ -1105,35 +1306,42 @@ async def generate_roadmap_proxy(request: Request):
             target_major_name = data.get("target_major")
             readiness_value = data.get("job_readiness_percentage")
             phases = data.get("phases", data.get("semesters"))
-            if student_id and target_major_id and target_major_name and readiness_value is not None and phases is not None:
-                readiness = float(readiness_value)
-                now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                conn = get_db()
-                with conn:
-                    conn.execute("""
-                    INSERT INTO roadmaps (
-                        student_id, target_major_id, target_major_name, job_readiness_percentage,
-                        phases_data, completed_items, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(student_id) DO UPDATE SET
-                        target_major_id = excluded.target_major_id,
-                        target_major_name = excluded.target_major_name,
-                        job_readiness_percentage = excluded.job_readiness_percentage,
-                        phases_data = excluded.phases_data,
-                        updated_at = excluded.updated_at;
-                    """, (
-                        student_id, target_major_id, target_major_name, readiness,
-                        json.dumps(phases, ensure_ascii=False), json.dumps({}), now_str, now_str
-                    ))
-                conn.close()
-            return data
+            sources = data.get("curriculum_sources")
+            if (target_major_id != major_id or data.get("curriculum_cohort_year") != cohort
+                    or not isinstance(target_major_name, str) or not target_major_name.strip()
+                    or not isinstance(phases, list) or len(phases) != 3
+                    or not isinstance(sources, list) or not sources
+                    or not all(isinstance(source, str) and source.startswith("https://") for source in sources)):
+                raise HTTPException(502, "Lộ trình thiếu dữ liệu chương trình, khóa hoặc nguồn hợp lệ.")
+            if readiness_value is not None and (not isinstance(readiness_value, (int, float)) or not 0 <= readiness_value <= 100):
+                raise HTTPException(502, "Điểm lộ trình không hợp lệ.")
+            now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with closing(get_db()) as conn, conn:
+                conn.execute("""
+                INSERT INTO roadmaps (student_id, target_major_id, target_major_name, job_readiness_percentage, initial_readiness_score,
+                    curriculum_cohort_year, curriculum_sources, phases_data, completed_items, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
+                ON CONFLICT(student_id, target_major_id) DO UPDATE SET
+                    target_major_name = excluded.target_major_name,
+                    job_readiness_percentage = excluded.job_readiness_percentage,
+                    initial_readiness_score = excluded.initial_readiness_score,
+                    curriculum_cohort_year = excluded.curriculum_cohort_year,
+                    curriculum_sources = excluded.curriculum_sources,
+                    phases_data = excluded.phases_data,
+                    completed_items = excluded.completed_items,
+                    updated_at = excluded.updated_at;
+                """, (student_id, target_major_id, target_major_name, readiness_value, readiness_value, cohort,
+                      json.dumps(sources), json.dumps(phases, ensure_ascii=False), now_str, now_str))
+                row = conn.execute("SELECT * FROM roadmaps WHERE student_id = ? AND target_major_id = ?",
+                                   (student_id, major_id)).fetchone()
+                return roadmap_record(row)
     except HTTPException:
         raise
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="AI backend quá thời gian phản hồi; không tạo lộ trình mẫu.") from exc
     except httpx.RequestError as exc:
         raise HTTPException(status_code=503, detail="Không kết nối được AI backend/Qwen; không tạo lộ trình mẫu.") from exc
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=502, detail="AI backend trả dữ liệu lộ trình không hợp lệ.") from exc
 
 
@@ -1183,13 +1391,13 @@ GRADE_LETTER_TO_POINT = {
 # =============================================================================
 
 @app.post("/api/v1/survey/riasec")
-async def save_survey_cloud(request: Request):
+async def save_survey_cloud(request: Request, student_id: str = Depends(require_student)):
     """Lưu kết quả và từng câu trả lời trắc nghiệm RIASEC vào CSDL SQLite trên AWS EC2."""
     try:
         data = await request.json()
     except Exception:
         data = {}
-    student_id = str(data.get("student_id", "SV-2025001"))
+    verify_student_id(student_id, data.get("student_id"))
     answers = data.get("answers", {})
     scores = data.get("scores", {})
     dominant_code = str(data.get("dominant_code", "I"))
@@ -1227,7 +1435,7 @@ async def save_survey_cloud(request: Request):
 
 
 @app.get("/api/v1/survey/riasec/{student_id}")
-async def get_survey_cloud(student_id: str):
+async def get_survey_cloud(student_id: str = Depends(require_owner)):
     """Truy xuất câu trả lời và kết quả RIASEC từ CSDL SQLite trên AWS EC2."""
     conn = get_db()
     cursor = conn.cursor()
@@ -1265,7 +1473,7 @@ async def get_survey_cloud(student_id: str):
 
 
 @app.get("/api/v1/user/{student_id}/full-state")
-async def get_user_full_state_cloud(student_id: str):
+async def get_user_full_state_cloud(student_id: str = Depends(require_owner)):
     """Tổng hợp toàn bộ trạng thái cá nhân hóa (Profile, RIASEC, Assessment, Roadmap, Chat) từ AWS EC2."""
     conn = get_db()
     cursor = conn.cursor()
@@ -1339,26 +1547,7 @@ async def get_user_full_state_cloud(student_id: str):
             pass
 
     # 4. Roadmap
-    cursor.execute("SELECT * FROM roadmaps WHERE student_id = ?", (student_id,))
-    r_row = cursor.fetchone()
-    roadmap = None
-    if r_row:
-        try:
-            phases_list = json.loads(r_row["phases_data"]) if "phases_data" in r_row.keys() and r_row["phases_data"] else []
-            completed_dict = json.loads(r_row["completed_items"]) if r_row["completed_items"] else {}
-            roadmap = {
-                "student_id": r_row["student_id"],
-                "target_major": r_row["target_major_name"],
-                "target_major_id": r_row["target_major_id"],
-                "job_readiness_percentage": r_row["job_readiness_percentage"],
-                "readiness_score": r_row["job_readiness_percentage"],
-                "phases": phases_list,
-                "semesters": phases_list,
-                "completed_items": completed_dict,
-                "updated_at": r_row["updated_at"]
-            }
-        except Exception:
-            pass
+    roadmaps = student_roadmaps(conn, student_id)
 
     # 5. Chat count
     cursor.execute("SELECT COUNT(*) FROM chat_history WHERE student_id = ?", (student_id,))
@@ -1371,7 +1560,8 @@ async def get_user_full_state_cloud(student_id: str):
         "profile": profile,
         "riasec_survey": survey,
         "assessment": assessment,
-        "roadmap": roadmap,
+        "roadmap": roadmaps[0] if roadmaps else None,
+        "roadmaps": roadmaps,
         "chat_message_count": chat_count,
         "updated_at": now_str
     }
@@ -1386,7 +1576,7 @@ class UpdateProfileRequest(BaseModel):
 
 
 @app.post("/api/v1/user/{student_id}/profile")
-async def update_user_profile_cloud(student_id: str, req: UpdateProfileRequest):
+async def update_user_profile_cloud(req: UpdateProfileRequest, student_id: str = Depends(require_owner)):
     """Cập nhật điểm GPA, số tín chỉ và thông tin hồ sơ sinh viên vào SQLite."""
     conn = get_db()
     cursor = conn.cursor()
@@ -1477,7 +1667,7 @@ def get_all_students_cloud():
         p = c.fetchone()
         c.execute("SELECT * FROM assessments WHERE student_id = ?", (sid,))
         a = c.fetchone()
-        c.execute("SELECT * FROM roadmaps WHERE student_id = ?", (sid,))
+        c.execute("SELECT * FROM roadmaps WHERE student_id = ? ORDER BY updated_at DESC, target_major_id LIMIT 1", (sid,))
         r = c.fetchone()
         c.execute("SELECT * FROM riasec_surveys WHERE student_id = ?", (sid,))
         s = c.fetchone()

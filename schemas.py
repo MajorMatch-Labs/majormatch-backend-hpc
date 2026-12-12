@@ -3,7 +3,7 @@
 Tuân thủ nghiêm ngặt chuẩn OpenAPI 3.1 và tài liệu API_SPEC.md.
 """
 
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Literal, Optional
 from pydantic import BaseModel, Field, ConfigDict
 
 
@@ -241,6 +241,14 @@ class ChatContext(BaseModel):
     missing_skills: Optional[List[str]] = None
 
 
+ChatModelId = Literal["qwen-base", "qwen-vku-qlora"]
+
+
+class ChatModelStatus(BaseModel):
+    id: ChatModelId
+    available: bool
+
+
 class ChatStreamRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -260,11 +268,13 @@ class ChatStreamRequest(BaseModel):
     )
     session_id: Optional[str] = Field(None, description="ID phiên hội thoại cố vấn")
     message: str = Field(..., min_length=1, description="Nội dung câu hỏi của người dùng")
+    model_id: ChatModelId = "qwen-base"
     context: Optional[ChatContext] = None
     major_focus: Optional[str] = None
     mastered_skills: Optional[List[str]] = None
     missing_skills: Optional[List[str]] = None
     student_profile_context: Optional[str] = None
+    gateway_profile_context: Optional[Dict[str, Any]] = None
 
 
 # =============================================================================

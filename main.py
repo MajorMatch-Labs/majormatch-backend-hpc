@@ -4,6 +4,8 @@ Hiện thực hóa toàn bộ các Endpoints theo chuẩn OpenAPI 3.1 và API_SP
 """
 
 import os
+import asyncio
+import hmac
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -25,6 +27,7 @@ from schemas import (
     RoadmapGenerationResponse,
     UpdateProgressRequest,
     ChatStreamRequest,
+    ChatModelStatus,
     HealthCheckResponse,
     ProblemDetails,
     GatewayNodeStatus,
@@ -39,12 +42,11 @@ from schemas import (
     UserPublicInfo
 )
 import secrets
+from chat_models import model_catalog
 from parser import DocumentExtractionError, parse_transcript_document
 from rag_service import OllamaAIService, chroma_service, OLLAMA_BASE_URL, OLLAMA_MODEL
 from recommendation_service import generate_ai_assessment
 from database import (
-    init_db,
-    save_roadmap,
     get_roadmap,
     update_roadmap_progress,
     save_assessment,
@@ -65,9 +67,6 @@ from database import (
     DB_PATH
 )
 
-# Khởi tạo CSDL SQLite bền vững
-init_db()
-
 # Khởi tạo ứng dụng FastAPI
 app = FastAPI(
     title="MajorMatch Private AI Compute Engine",
@@ -86,6 +85,31 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# The compute node does not publish its legacy learner-data routes. The
+# Gateway authenticates students and uses a distinct credential for compute.
+COMPUTE_ROUTES = {
+    ("POST", "/api/v1/profile/upload-transcript"),
+    ("POST", "/api/v1/assessment/calculate-match"),
+    ("POST", "/api/v1/roadmap/generate"),
+    ("POST", "/api/v1/chat/stream"),
+    ("GET", "/api/v1/chat/models"),
+}
+
+
+@app.middleware("http")
+async def require_gateway(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path != "/api/v1/health":
+        if not any(allowed_path == path for _, allowed_path in COMPUTE_ROUTES):
+            return JSONResponse({"detail": "API chỉ được phục vụ qua Gateway."}, status_code=404)
+        if (request.method, path) not in COMPUTE_ROUTES:
+            return JSONResponse({"detail": "Phương thức không được hỗ trợ."}, status_code=405)
+        token = os.getenv("MAJORMATCH_HPC_TOKEN", "")
+        provided = request.headers.get("authorization", "")
+        if len(token) < 32 or not hmac.compare_digest(provided.encode(), f"Bearer {token}".encode()):
+            return JSONResponse({"detail": "Yêu cầu phải đến từ Gateway."}, status_code=401)
+    return await call_next(request)
 
 
 # =============================================================================
@@ -226,22 +250,6 @@ async def upload_transcript(
     try:
         response = await run_in_threadpool(parse_transcript_document, file_bytes)
 
-        # Nếu có student_id và tệp là hồ sơ hợp lệ (CV hoặc Bảng điểm), tự động lưu vào CSDL
-        if student_id and response.profile_data and response.profile_data.is_valid_profile:
-            p = response.profile_data
-            courses_dicts = [c.model_dump() for c in p.courses]
-            try:
-                save_user_profile(
-                    student_id=student_id,
-                    full_name=f"Sinh viên {student_id}",
-                    cumulative_gpa=p.cumulative_gpa,
-                    total_credits=p.total_credits,
-                    courses=courses_dicts,
-                    detected_skills=p.detected_skills
-                )
-            except Exception as e:
-                print(f"Lỗi tự động lưu user_profile: {e}")
-
         return response
     except DocumentExtractionError as exc:
         raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -301,15 +309,9 @@ async def get_profile_endpoint(student_id: str):
 )
 async def calculate_match(request_body: CalculateMatchRequest):
     try:
-        result = await generate_ai_assessment(request_body)
-        if request_body.student_id:
-            save_assessment(
-                student_id=request_body.student_id,
-                target_career=",".join(request_body.target_career_tags),
-                assessment_dict=result.model_dump()
-            )
-
-        return result
+        return await asyncio.wait_for(generate_ai_assessment(request_body), timeout=250)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "Node HPC xử lý đánh giá quá thời gian.") from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -361,29 +363,14 @@ async def save_assessment_endpoint(student_id: str, request_body: Dict[str, Any]
 @app.post(
     "/api/v1/roadmap/generate",
     response_model=RoadmapGenerationResponse,
-    summary="RAG truy xuất ChromaDB và Ollama Qwen 2.5 sinh lộ trình 3 giai đoạn & lưu SQLite",
+    summary="RAG truy xuất ChromaDB và Ollama Qwen 2.5 sinh lộ trình 3 giai đoạn",
     tags=["Roadmap"]
 )
 async def generate_roadmap(request_body: RoadmapGenerationRequest):
     try:
-        response = await OllamaAIService.generate_roadmap_json(request_body)
-        response.student_id = request_body.student_id
-        response.target_major_id = request_body.target_major_id
-
-        # Chỉ ghi hồ sơ nếu người gọi cung cấp định danh thật và có readiness thực.
-        if request_body.student_id and response.job_readiness_percentage is not None:
-            save_roadmap(
-                student_id=request_body.student_id,
-                target_major_id=request_body.target_major_id,
-                target_major_name=response.target_major,
-                job_readiness=response.job_readiness_percentage,
-                phases=[s.model_dump() for s in response.semesters],
-                completed_items={},
-                curriculum_cohort_year=response.curriculum_cohort_year,
-                curriculum_sources=response.curriculum_sources,
-            )
-
-        return response
+        return await asyncio.wait_for(OllamaAIService.generate_roadmap_json(request_body), timeout=105)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "Node HPC xử lý lộ trình quá thời gian.") from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -435,6 +422,11 @@ async def update_roadmap_progress_endpoint(student_id: str, request_body: Update
 # =============================================================================
 # ENDPOINT 4: STREAMING TRỢ LÝ ẢO AI (SERVER-SENT EVENTS)
 # =============================================================================
+@app.get("/api/v1/chat/models", response_model=list[ChatModelStatus], tags=["Assistant"])
+async def get_chat_models() -> list[ChatModelStatus]:
+    return await model_catalog()
+
+
 @app.post(
     "/api/v1/chat/stream",
     summary="Trợ lý ảo cố vấn học tập streaming token thời gian thực",
