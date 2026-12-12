@@ -12,6 +12,8 @@ This folder holds a source inventory and local, Git-ignored copies of VKU curric
 
 Detailed collection progress, coverage limits, and OCR review notes are in [DATA_COLLECTION_LOG.md](./DATA_COLLECTION_LOG.md). Catalog/code discrepancies and mapping rules are recorded in [PROGRAM_CODE_REVIEW.md](./PROGRAM_CODE_REVIEW.md).
 
+The 2026-12-13 Drive review is recorded in [the approved manifest](./review/DRIVE_REVIEW_2026-12-13.csv) and [the full decision list](./review/DRIVE_REVIEW_2026-12-13.json). See the [roadmap ingestion log](../../docs/VKU_ROADMAP_DRIVE_INGESTION_LOG.md) for local indexing commands and the live Qwen test.
+
 ## Manifests and scripts
 
 - `SOURCE_MANIFEST.csv` / `.json` — VKU cohort-page PDF links, resolved links, checksums, sizes, and page counts.

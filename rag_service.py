@@ -341,7 +341,8 @@ class ChromaDBService:
         # This separate collection is intentionally empty until verified sources are imported.
         self.collection = self.client.get_or_create_collection(
             name=CURRICULUM_COLLECTION_NAME,
-            metadata={"hnsw:space": "cosine"},
+            metadata={"hnsw:space": "cosine", "embedding_model": OLLAMA_EMBEDDING_MODEL},
+            embedding_function=None,
         )
         self.document_collection = self.client.get_or_create_collection(
             name=CURRICULUM_DOCUMENT_COLLECTION_NAME,
@@ -370,16 +371,23 @@ class ChromaDBService:
     ) -> List[Dict[str, Any]]:
         if not target_major_id:
             raise HTTPException(status_code=422, detail="Thiếu mã chương trình VKU mục tiêu.")
-        query_text = " ".join(missing_skills) if missing_skills else f"Chương trình {target_major_id}"
+        # A career direction may consult a reviewed curriculum without
+        # changing the actual program and cohort of the source.
+        references = {
+            ("SE_FULLSTACK", 2023): "drive:1hz_FxxpkIWn5lMjbEgk5QqYpZcSJ9Pe9",
+        }
+        program_id = references.get((target_major_id, curriculum_cohort_year), target_major_id)
+        query_text = " ".join(missing_skills) or (
+            "Lập trình cơ bản, cơ sở dữ liệu, thiết kế web, phát triển phần mềm và đồ án"
+            if target_major_id == "SE_FULLSTACK" else f"Chương trình {target_major_id}"
+        )
+        where = {"$and": [{"cohort_year": curriculum_cohort_year}, {"program_id": program_id}]}
         try:
-            results = self.collection.query(
-                query_texts=[query_text],
-                n_results=top_k,
-                where={"$and": [
-                    {"cohort_year": curriculum_cohort_year},
-                    {"program_id": target_major_id},
-                ]},
-            )
+            if self.collection.get(where=where, limit=1, include=[])["ids"]:
+                results = self.collection.query(query_embeddings=embed_texts([query_text], timeout=25),
+                                                n_results=top_k, where=where)
+            else:
+                results = {}
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Không truy vấn được kho CTĐT VKU đã xác minh.") from exc
 
@@ -414,23 +422,38 @@ class ChromaDBService:
             conditions.append({"degree_track": next(iter(tracks))})
         where = {"$and": conditions}
         try:
-            codes = sorted(set(re.findall(r"(?<![\w])[A-Z]{2,5}\d{3,5}(?![\w])", query_text.upper())))
+            selected_sources = self.document_collection.get(where=where, include=["metadatas"])["metadatas"] or []
+            query_scope = _fold_scope_text(query_text)
+            titles = {row["source_key"]: row["source_title"] for row in selected_sources
+                      if row.get("source_key") and row.get("source_title")}
+            named_sources = [key for key, title in titles.items()
+                             if _fold_scope_text(title.rsplit(".", 1)[0]) in query_scope]
+            if len(named_sources) == 1:
+                where = {"$and": [*conditions, {"source_key": named_sources[0]}]}
+            codes = set(re.findall(r"(?<![\w-])[A-Z]{2}[A-Z0-9-]*\d(?![\w-])", query_text.upper()))
             if len(codes) == 1:
                 exact = self.document_collection.get(
-                    where={"$and": [*conditions, {"course_code": codes[0]}]}, limit=top_k,
+                    where={"$and": [*where["$and"], {"course_code": next(iter(codes))}]},
                 )
                 exact_rows = self._rows({
                     "metadatas": [exact.get("metadatas") or []],
                     "documents": [exact.get("documents") or []],
                 })
                 if exact_rows:
-                    return exact_rows
+                    if len({row.get("source_key") for row in exact_rows}) > 1:
+                        raise HTTPException(409, "Có nhiều bản chương trình cho mã học phần này. Hãy ghi rõ văn bằng hoặc tên tài liệu.")
+                    return exact_rows[:top_k]
+            if len(titles) > 1 and len(named_sources) != 1:
+                options = "; ".join(sorted(titles.values())[:6])
+                raise HTTPException(409, f"Có nhiều bản chương trình cùng ngành và khóa. Hãy ghi rõ văn bằng hoặc tên tài liệu: {options}.")
             query_embedding = embed_texts([query_text])[0]
             results = self.document_collection.query(
                 query_embeddings=[query_embedding],
                 n_results=top_k,
                 where=where,
             )
+        except HTTPException:
+            raise
         except EmbeddingServiceError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
@@ -524,11 +547,6 @@ class OllamaAIService:
                 "credits": row.get("credits"),
                 "skills": _as_string_list(row.get("skills")),
                 "prerequisites": _as_string_list(row.get("prerequisites")),
-                "program_id": row.get("program_id"),
-                "program_name": row.get("program_name"),
-                "source": _source_label(row),
-                "source_url": _source_url(row),
-                "source_text": row.get("source_text"),
             })
         readiness = request.initial_readiness_score
         allowed_skills = sorted(set(request.missing_skills) | {
@@ -537,12 +555,12 @@ class OllamaAIService:
         return f"""Bạn là cố vấn học tập MajorMatch. Trả lời bằng tiếng Việt.
 Dữ kiện CTĐT phải lấy nguyên văn từ hồ sơ nguồn bên dưới, đúng khóa {cohort_year} và chương trình {request.target_major_id}.
 Không dùng thông tin từ khóa khác. Không tự thêm môn, mã môn, số tín chỉ, điều kiện tiên quyết hay tuyên bố đây là yêu cầu bắt buộc của VKU.
-Chỉ chọn course_code có trong dữ liệu cung cấp. Tên môn và tín chỉ phải khớp nguồn. Nếu dữ liệu không đủ thì trả danh sách rỗng thay vì đoán.
+Chỉ chọn course_code có trong dữ liệu cung cấp. Tên môn và tín chỉ do hệ thống lấy từ mã đã chọn. Tuyệt đối không ghi lại tên hoặc số tín chỉ trong JSON hay trong lý do. Chọn tối đa 2 học phần mỗi giai đoạn và không lặp mã. Nếu dữ liệu không đủ thì trả danh sách rỗng thay vì đoán.
 Tạo đúng 3 giai đoạn năng lực, không chia theo học kỳ. Đề tài đồ án và chứng chỉ (nếu có) chỉ là gợi ý do AI tạo, không phải dữ kiện/chứng nhận của VKU.
 Chỉ sử dụng target_skills/milestone_skills từ danh sách cho phép sau: {json.dumps(allowed_skills, ensure_ascii=False)}.
 Không tự tạo điểm sẵn sàng. Giữ readiness_score là {readiness if readiness is not None else "null"}.
 Trả DUY NHẤT JSON có dạng:
-{{"target_major":"...","semesters":[{{"phase_number":1,"phase_title":"Giai đoạn 1: ...","target_focus":"...","milestone_skills":[],"recommended_courses":[{{"course_code":"...","course_name":"...","credits":2,"rationale":"...","target_skills":[]}}],"certifications":[],"practical_project":{{"project_title":"...","description":"Gợi ý do AI tạo","target_skills":[]}}}},{{"phase_number":2,"phase_title":"Giai đoạn 2: ...","target_focus":"...","milestone_skills":[],"recommended_courses":[],"certifications":[],"practical_project":{{"project_title":"...","description":"Gợi ý do AI tạo","target_skills":[]}}}},{{"phase_number":3,"phase_title":"Giai đoạn 3: ...","target_focus":"...","milestone_skills":[],"recommended_courses":[],"certifications":[],"practical_project":{{"project_title":"...","description":"Gợi ý do AI tạo","target_skills":[]}}}}]}}
+{{"semesters":[{{"phase_title":"Nền tảng","target_focus":"...","recommended_courses":[{{"course_code":"mã từ danh sách","rationale":"Lý do ngắn gọn"}}]}},{{"phase_title":"Ứng dụng","target_focus":"...","recommended_courses":[]}},{{"phase_title":"Thực hành","target_focus":"...","recommended_courses":[]}}]}}
 Thông tin người học:
 - Chương trình mục tiêu: {request.target_major_id}
 - Kỹ năng cần bồi đắp: {json.dumps(request.missing_skills, ensure_ascii=False)}
@@ -594,8 +612,9 @@ Nguồn CTĐT đã truy xuất:
                 credits = row.get("credits")
                 if not source_name or not isinstance(credits, int):
                     raise HTTPException(status_code=503, detail=f"Bản ghi môn {code} thiếu tên hoặc số tín chỉ đã xác minh.")
-                returned_name = str(item.get("course_name") or "").strip()
-                if returned_name.casefold() != source_name.casefold() or item.get("credits") != credits:
+                returned_name = item.get("course_name")
+                if ((returned_name is not None and str(returned_name).strip().casefold() != source_name.casefold())
+                        or (item.get("credits") is not None and item["credits"] != credits)):
                     raise HTTPException(status_code=502, detail=f"Qwen làm sai tên/tín chỉ của môn {code} so với nguồn.")
                 source_skills = _as_string_list(row.get("skills"))
                 proposed_skills = _as_string_list(item.get("target_skills"))
@@ -607,6 +626,8 @@ Nguồn CTĐT đã truy xuất:
                     for prerequisite in prerequisites
                     if prerequisite.strip().casefold() not in {"none", "không", "không có"}
                 )
+                if row.get("prerequisite_column_present") is False:
+                    prerequisites_satisfied = None
                 rationale = item.get("rationale")
                 if not isinstance(rationale, str) or not rationale.strip():
                     raise HTTPException(status_code=502, detail=f"Qwen thiếu lý do đề xuất môn {code}.")
@@ -618,6 +639,7 @@ Nguồn CTĐT đã truy xuất:
                     target_skills=proposed_skills,
                     prerequisites_satisfied=prerequisites_satisfied,
                     source_url=_source_url(row),
+                    source_locator=row.get("source_locator"),
                 ))
 
             milestone_skills = _as_string_list(raw_phase.get("milestone_skills"))
@@ -650,8 +672,13 @@ Nguồn CTĐT đã truy xuất:
                 practical_project=project,
             ))
 
+        if retrieved_courses and not used_course_codes:
+            raise HTTPException(502, "Qwen chưa đề xuất học phần nào từ nguồn đã truy xuất.")
+
         source_urls = sorted({_source_url(row) for row in retrieved_courses if _source_url(row)})
-        program_name = request.target_major or next(
+        program_name = request.target_major or (
+            "Phát triển Web Fullstack" if request.target_major_id == "SE_FULLSTACK" else None
+        ) or next(
             (str(row.get("program_name")).strip() for row in retrieved_courses if row.get("program_name")),
             request.target_major_id or "",
         )
@@ -675,7 +702,8 @@ Nguồn CTĐT đã truy xuất:
         cohort_year = _resolve_curriculum_cohort(request.curriculum_cohort_year, request.student_id)
         if not request.target_major_id:
             raise HTTPException(status_code=422, detail="Thiếu chương trình VKU mục tiêu.")
-        retrieved_courses = chroma_service.query_recommended_courses(
+        retrieved_courses = await run_in_threadpool(
+            chroma_service.query_recommended_courses,
             request.missing_skills,
             request.target_major_id,
             cohort_year,
@@ -692,7 +720,7 @@ Nguồn CTĐT đã truy xuất:
                             "prompt": prompt,
                             "format": "json",
                             "stream": False,
-                            "options": {"temperature": 0.1, "top_p": 0.9, "num_predict": 1400},
+                            "options": {"temperature": 0, "num_predict": 850},
                         },
                     )
                     response.raise_for_status()

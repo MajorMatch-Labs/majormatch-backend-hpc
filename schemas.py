@@ -174,11 +174,12 @@ class RecommendedCourse(BaseModel):
 
     course_code: str = Field(..., description="Mã môn học")
     course_name: str = Field(..., description="Tên môn học")
-    credits: int = Field(..., ge=1, le=6, description="Số tín chỉ")
+    credits: int = Field(..., ge=1, le=20, description="Số tín chỉ")
     rationale: str = Field(..., description="Lý do đề xuất môn này")
     target_skills: List[str] = Field(default_factory=list, description="Kỹ năng cụ thể học phần cung cấp")
-    prerequisites_satisfied: bool = Field(True, description="Điều kiện tiên quyết đã thỏa mãn")
+    prerequisites_satisfied: Optional[bool] = Field(True, description="Điều kiện tiên quyết đã thỏa mãn, null nếu nguồn thiếu cột")
     source_url: Optional[str] = Field(None, description="Nguồn CTĐT chính thức của học phần")
+    source_locator: Optional[str] = Field(None, description="Vị trí dòng hoặc mục trong tài liệu nguồn")
 
 
 class PracticalProject(BaseModel):

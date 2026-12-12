@@ -5,7 +5,6 @@ import csv
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
@@ -15,6 +14,7 @@ import chromadb
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 from ollama_embeddings import OLLAMA_EMBEDDING_MODEL, embed_texts
+from vku_course_tables import COURSE_CODE, course_table_columns
 from vku_source_scope import degree_tracks
 
 SOURCE_DIR = BACKEND_DIR / "data_sources" / "vku-curricula"
@@ -22,10 +22,6 @@ DEFAULT_REVIEW_MANIFEST = SOURCE_DIR / "review" / "SOURCE_REVIEW.csv"
 COLLECTION_NAME = "vku_curriculum_documents_v1"
 DEFAULT_CHUNK_CHARS = 1800
 DEFAULT_OVERLAP_CHARS = 240
-COURSE_TABLE_COLUMNS = (
-    "Số TT", "Mã HP", "Học phần", "LT", "TH", "Tổng", "Bắt buộc",
-    "Tự chọn bắt buộc", "Tư chọn tự do", "Tiên quyết", "Học trước", "Song hành", "",
-)
 
 
 def _sha256(path: Path) -> str:
@@ -81,6 +77,8 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
     source_hash = review_row["source_sha256"].strip()
     source_key = review_row["source_key"].strip()
     tracks = degree_tracks(source_title)
+    if not tracks and review_row.get("reviewed_degree_track") in {"bachelor", "engineer"}:
+        tracks = {review_row["reviewed_degree_track"]}
     if not source_path.is_file():
         raise FileNotFoundError(f"Approved source has no extracted text file: {source_path}")
     if _sha256(source_path) != review_row["extracted_sha256"].strip():
@@ -97,7 +95,9 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
         raise ValueError(f"Approved source {source_key} is missing a title or source URL.")
 
     with source_path.open("r", encoding="utf-8-sig") as handle:
-        course_table = None
+        tables = {}
+        previous_table = ""
+        previous_cells = []
         for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
@@ -115,18 +115,18 @@ def _records(review_row: dict, chunk_chars: int, overlap_chars: int) -> Iterable
             table = locator.partition(".row.")[0]
             cells = record.get("cells") or []
             course_code = course_name = None
-            if (
-                len(cells) == len(COURSE_TABLE_COLUMNS)
-                and tuple(cells[3:-1]) == COURSE_TABLE_COLUMNS[3:-1]
-            ):
-                course_table = table
-            elif course_table and table == course_table and len(cells) == len(COURSE_TABLE_COLUMNS):
+            header = course_table_columns(cells, previous_cells) if previous_table == table else None
+            previous_cells, previous_table = cells, table
+            labels = tables.get(table)
+            if header:
+                tables[table] = header
+            elif labels and len(cells) == len(labels):
                 candidate = str(cells[1]).strip()
-                if re.fullmatch(r"[A-Z]{2,5}\d{3,5}", candidate, re.IGNORECASE) and str(cells[2]).strip():
+                if COURSE_CODE.fullmatch(candidate) and str(cells[2]).strip():
                     course_code, course_name = candidate.upper(), str(cells[2]).strip()
                     text = "\n".join(
                         f"{label}: {value or '(ô trống trong bản gốc)'}"
-                        for label, value in zip((*COURSE_TABLE_COLUMNS[:-1], "Học kỳ"), cells)
+                        for label, value in zip(labels, cells) if label
                     )
             page = record.get("page")
             if not locator and page not in (None, ""):
@@ -187,6 +187,7 @@ def index_approved_sources(
     batch_size: int = 24,
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
     overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+    skip_indexed: bool = False,
 ) -> int:
     review_rows = _read_review_rows(review_manifest)
     approved = [
@@ -221,12 +222,21 @@ def index_approved_sources(
             embeddings=embeddings,
         )
         imported += len(batch_ids)
+        if imported % (batch_size * 16) == 0:
+            print(f"Indexed {imported} reviewed VKU chunks", flush=True)
         batch_ids.clear()
         batch_docs.clear()
         batch_metadata.clear()
 
     for row in approved:
+        indexed = {}
+        if skip_indexed:
+            existing = collection.get(where={"$and": [{"source_key": row["source_key"]},
+                {"source_sha256": row["source_sha256"]}]}, include=["documents", "metadatas"])
+            indexed = dict(zip(existing["ids"], zip(existing["documents"], existing["metadatas"])))
         for record_id, document, metadata in _records(row, chunk_chars, overlap_chars):
+            if indexed.get(record_id) == (document, metadata):
+                continue
             batch_ids.append(record_id)
             batch_docs.append(document)
             batch_metadata.append(metadata)
@@ -242,6 +252,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=24)
     parser.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS)
     parser.add_argument("--overlap-chars", type=int, default=DEFAULT_OVERLAP_CHARS)
+    parser.add_argument("--skip-indexed", action="store_true", help="Resume an import with the same chunk settings.")
     args = parser.parse_args()
     if args.batch_size < 1 or args.chunk_chars < 128 or not 0 <= args.overlap_chars < args.chunk_chars:
         parser.error("Invalid batch or chunk sizing values.")
@@ -250,6 +261,7 @@ def main() -> None:
         batch_size=args.batch_size,
         chunk_chars=args.chunk_chars,
         overlap_chars=args.overlap_chars,
+        skip_indexed=args.skip_indexed,
     )
     print(f"Indexed {count} reviewed VKU text chunks into {COLLECTION_NAME}.")
 
