@@ -281,9 +281,14 @@ class PDFParserEngine:
             r"履歴書|職務経歴書|職歴|学歴|資格",
         )
         matches = sum(bool(re.search(pattern, clean_text, re.I)) for pattern in indicators)
-        if matches >= 2:
+        # CV layouts and languages vary. One recognizable CV heading/section or
+        # independently detected skill is enough; GPA/course rows are optional.
+        if matches >= 1 or regex_skills:
             return True, "cv", regex_skills, "Chỉ trích xuất kỹ năng và thông tin học tập được ghi trong CV."
-        raise DocumentExtractionError("UNRELATED_DOCUMENT", "Tệp chưa có cấu trúc CV hoặc bảng điểm đủ rõ. Hãy tải đúng hồ sơ cá nhân để phân tích.")
+        # The upload surface is explicitly for a learner's CV/transcript. If a
+        # readable PDF has an unfamiliar CV layout, preserve it as sparse CV
+        # evidence instead of rejecting it for lacking GPA/section keywords.
+        return True, "cv", regex_skills, "Đã đọc PDF; trường không xuất hiện trong tài liệu được giữ là chưa có dữ liệu."
 
 
 def parse_transcript_document(file_bytes: bytes) -> TranscriptParsingResponse:
@@ -307,9 +312,9 @@ def parse_transcript_document(file_bytes: bytes) -> TranscriptParsingResponse:
         missing.append("total_credits")
     if not skills:
         missing.append("detected_skills")
-        warnings.append("Chưa nhận diện được kỹ năng phù hợp để so khớp; hãy bổ sung hồ sơ có thông tin kỹ năng cụ thể.")
-    if not skills and not courses and gpa is None:
-        raise DocumentExtractionError("NO_USABLE_EVIDENCE", "Đọc được văn bản nhưng chưa tìm thấy kỹ năng hoặc điểm học tập dùng cho tính toán. Hãy tải CV có thông tin rõ hơn.")
+        warnings.append("Chưa nhận diện được kỹ năng trong tài liệu; danh sách kỹ năng để trống và có thể bổ sung sau.")
+    if not courses and gpa is None and not credit_match:
+        warnings.append("Tài liệu không có dữ liệu học tập; GPA để trống, số tín chỉ và môn học được tính là 0.")
     if method != "pdf_text":
         warnings.append("Tài liệu đã được đọc bằng OCR. Vui lòng kiểm tra lại kỹ năng và điểm số đã trích xuất.")
     del raw_text, clean_text

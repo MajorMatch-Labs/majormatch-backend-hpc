@@ -132,10 +132,16 @@ class DocumentIngestionTests(unittest.TestCase):
             parse_transcript_document(text_pdf(["Machine Learning Lecture\nEducation and skills\nPython and PyTorch are used in this course syllabus."]))
         self.assertEqual(error.exception.code, "UNRELATED_DOCUMENT")
 
-    def test_empty_readable_cv_does_not_create_skills_or_courses(self):
-        with self.assertRaises(DocumentExtractionError) as error:
-            parse_transcript_document(text_pdf(["SYNTHETIC CV\nEDUCATION\nUniversity student.\nEXPERIENCE\nNo technical activities are described here."]))
-        self.assertEqual(error.exception.code, "NO_USABLE_EVIDENCE")
+    def test_sparse_readable_cv_is_accepted_without_inventing_profile_fields(self):
+        profile = parse_transcript_document(text_pdf(["SYNTHETIC CV\nEDUCATION\nUniversity student.\nEXPERIENCE\nNo technical activities are described here."])).profile_data
+        self.assertTrue(profile.is_valid_profile)
+        self.assertEqual(profile.document_type, "cv")
+        self.assertEqual(profile.detected_skills, [])
+        self.assertEqual(profile.courses, [])
+        self.assertIsNone(profile.cumulative_gpa)
+        self.assertEqual(profile.total_credits, 0)
+        self.assertIn("detected_skills", profile.missing_fields)
+        self.assertIn("cumulative_gpa", profile.missing_fields)
 
     def test_scan_without_ocr_is_an_actionable_error(self):
         with patch("parser._ocr_page", side_effect=DocumentExtractionError("OCR_UNAVAILABLE", "OCR is unavailable", 503)):
