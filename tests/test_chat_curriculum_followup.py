@@ -1,6 +1,7 @@
 import asyncio
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import chromadb
 from schemas import ChatStreamRequest
@@ -86,11 +87,12 @@ class ChatCurriculumFollowupTests(unittest.TestCase):
             "completed_items": {"CS102": True},
             "updated_at": "2026-12-02T00:00:00Z",
         }
-        request = ChatStreamRequest(student_id="TESTING-ONLY", message="Điểm môn học trong hồ sơ của tôi?")
+        request = ChatStreamRequest(message="Gợi ý cho tôi dựa trên điểm môn học, kỹ năng và lộ trình?",
+                                    gateway_profile_context={**user_state, "roadmap": roadmap})
 
-        with patch("database.get_user_full_state", return_value=user_state), \
-             patch("database.get_roadmap", return_value=roadmap), \
-             patch("database.save_chat_message"), \
+        with patch("rag_service.choose_with_ollama", new=AsyncMock(return_value="A")), \
+             patch("database.get_user_profile", side_effect=AssertionError("HPC must not read the learner DB")), \
+             patch("database.save_chat_message", side_effect=AssertionError("HPC must not save messages")), \
              patch("rag_service.httpx.AsyncClient", _FakeOllamaClient):
             asyncio.run(collect_events(OllamaAIService.stream_chat_tokens(request)))
 
@@ -117,14 +119,14 @@ class ChatCurriculumFollowupTests(unittest.TestCase):
              "phases": [{"phase_number": 1, "phase_title": "Foundation",
                          "recommended_courses": [{"course_code": "CS102", "course_name": "Data Structures", "credits": 3}]}],
              "completed_items": {"CS102": True}, "updated_at": "2026-12-02T00:00:00Z"},
-            "Môn nào trong bảng điểm của tôi?",
+            "Gợi ý dựa trên GPA, điểm môn học, kỹ năng và lộ trình của tôi?",
         )
 
         self.assertEqual(context["detected_skills_from_uploaded_profile"], ["Python", "SQL"])
         self.assertEqual(context["course_grades_from_uploaded_profile"][0]["grade_point_4_scale"], 3.5)
         self.assertEqual(context["saved_roadmap"]["phases"][0]["phase_title"], "Foundation")
         self.assertNotIn("2.89", str(context))
-        self.assertIn("not included", context["cumulative_gpa"])
+        self.assertIsNone(context["verified_cumulative_gpa"])
 
     def test_personal_course_question_skips_official_curriculum_lookup(self):
         self.assertTrue(_is_personal_profile_question("Điểm môn học của tôi thế nào?"))
@@ -136,11 +138,12 @@ class ChatCurriculumFollowupTests(unittest.TestCase):
             message="Khóa 23 có bao nhiêu học phần?",
         )
 
-        events = asyncio.run(collect_events(OllamaAIService.stream_chat_tokens(request)))
-        answer = "".join(events).casefold()
-
-        self.assertIn('"done": true', answer)
-        self.assertEqual(answer.count("vku"), 2)
+        with patch("rag_service.choose_with_ollama", new=AsyncMock(return_value="B")):
+            events = asyncio.run(collect_events(OllamaAIService.stream_chat_tokens(request)))
+        responses = [json.loads(event.split("data: ")[1]) for event in events if event.startswith("event: message")]
+        self.assertEqual(len(responses), 1)
+        self.assertTrue(responses[0]["done"])
+        self.assertIn("hãy cho mình biết chương trình VKU", responses[0]["token"])
 
     def test_chat_request_drops_unverified_gpa_fields(self):
         request = ChatStreamRequest(
@@ -161,7 +164,8 @@ class ChatCurriculumFollowupTests(unittest.TestCase):
             message="Công Nghệ Thông Tin",
         )
 
-        with patch("rag_service.chroma_service.query_curriculum", return_value=[]) as query:
+        with patch("rag_service.choose_with_ollama", new=AsyncMock(return_value="B")), \
+             patch("rag_service.chroma_service.query_curriculum", return_value=[]) as query:
             events = asyncio.run(collect_events(OllamaAIService.stream_chat_tokens(request)))
 
         query.assert_called_once()
@@ -180,7 +184,8 @@ class ChatCurriculumFollowupTests(unittest.TestCase):
             message="Còn điều kiện tiên quyết thì sao?",
         )
 
-        with patch("rag_service.chroma_service.query_curriculum", return_value=[]) as query:
+        with patch("rag_service.choose_with_ollama", new=AsyncMock(return_value="B")), \
+             patch("rag_service.chroma_service.query_curriculum", return_value=[]) as query:
             events = asyncio.run(collect_events(OllamaAIService.stream_chat_tokens(request)))
 
         query.assert_called_once()
