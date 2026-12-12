@@ -1,4 +1,4 @@
-"""Import reviewed VKU curriculum CSV or source-linked DOCX tables into ChromaDB."""
+"""Import reviewed VKU curriculum CSV or source-linked Word tables into ChromaDB."""
 
 import argparse
 import csv
@@ -34,7 +34,7 @@ def read_reviewed_docx(row: dict, program_id: str | None = None) -> List[Dict[st
         raise ValueError("Source needs provenance and content review.")
     raw = _manifest_path(row["source_path"])
     extracted = _manifest_path(row["extracted_path"])
-    if raw.suffix.lower() != ".docx" or _sha256(raw) != row["source_sha256"] or _sha256(extracted) != row["extracted_sha256"]:
+    if raw.suffix.lower() not in {".docx", ".doc"} or _sha256(raw) != row["source_sha256"] or _sha256(extracted) != row["extracted_sha256"]:
         raise ValueError("Source format or checksum differs from the review manifest.")
     uri = urlparse(row["source_url"])
     if uri.scheme != "https" or uri.hostname not in {OFFICIAL_HOST, "drive.google.com"}:
@@ -203,7 +203,7 @@ def main() -> None:
         elif args.program_id:
             parser.error("--program-id requires --source-key")
         records = [record for row in rows.values()
-                   if row["source_format"].lower() == "docx" and row["content_review_status"] == "approved"
+                   if row["source_format"].lower() in {"doc", "docx"} and row["content_review_status"] == "approved"
                    for record in read_reviewed_docx(row, args.program_id)]
     elif args.csv_file and not args.review_manifest and not args.source_key and not args.program_id:
         records = read_records(args.csv_file)

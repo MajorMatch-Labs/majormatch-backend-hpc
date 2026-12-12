@@ -2,6 +2,8 @@
 
 Ngày thực hiện: 13/12/2026.
 
+Xem [nhật ký hậu kiểm 11 tệp Drive](./VKU_DRIVE_FOLLOWUP_LOG.md) cho đợt bổ sung sau lượt nạp ban đầu.
+
 ## Phạm vi và quyết định rà soát
 
 - Đã đối chiếu SHA-256 của 113 nguồn trong bộ dữ liệu local, gồm 64 tệp Drive và 49 PDF từ danh mục VKU. Tất cả 56 DOCX từ Drive có bản trích xuất khớp các đoạn văn và dòng bảng OOXML của tệp gốc. Với 49 PDF trong danh mục, 40 bản trích xuất khớp lớp chữ của PDF và 9 bản còn cần xem lại chữ hoặc OCR trước khi duyệt ở cấp học phần.
